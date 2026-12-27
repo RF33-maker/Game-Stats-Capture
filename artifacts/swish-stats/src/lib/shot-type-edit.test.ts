@@ -99,3 +99,22 @@ test("a basket added later keeps its shot type, and can go to the team", async (
   assert.match(res.body.playByPlay.eventText, /BLA made 2-pt putback dunk \(fast break\)/);
   assert.equal(store.games.get(game.id).clockSeconds, 300, "the live clock is left alone");
 });
+
+test("a point added at halftime counts in the first half and leaves Q3 ready to start", async () => {
+  const app = await newApp();
+  const { store } = app;
+  const game = store.games.create({ status: "active", date: "2026-12-27", captureMode: "complex", periodCount: 4, periodDurationMins: 10, currentPeriod: 2, clockSeconds: 5 });
+  const home = store.teams.create({ gameId: game.id, isHome: true, name: "Blanco", abbreviation: "BLA" });
+  const away = store.teams.create({ gameId: game.id, isHome: false, name: "Noir", abbreviation: "NOI" });
+  const post = (body: object) => app.handleLocalRequest("POST", `/api/games/${game.id}/stats`, body);
+  await post({ teamId: away.id, playerId: null, period: 2, clockSeconds: 5, eventType: "2ptm", value: 2 });
+  await post({ teamId: null, playerId: null, period: 2, clockSeconds: 0, eventType: "period_end", value: 0 });
+  store.games.update(game.id, { currentPeriod: 3, clockSeconds: 600 });
+
+  const res = await post({ teamId: home.id, playerId: null, period: 2, clockSeconds: 0, eventType: "ftm", value: 1, retro: true });
+  assert.equal(res.status, 201);
+  assert.deepEqual([res.body.playByPlay.homeScore, res.body.playByPlay.awayScore, res.body.playByPlay.period], [1, 2, 2]);
+  const after = store.games.get(game.id);
+  assert.deepEqual([after.currentPeriod, after.clockSeconds, after.possessionTeamId], [3, 600, null]);
+  assert.deepEqual(store.statEvents.forGame(game.id).sort(app.byOrder).map((e: any) => e.eventType), ["2ptm", "ftm", "period_end"]);
+});

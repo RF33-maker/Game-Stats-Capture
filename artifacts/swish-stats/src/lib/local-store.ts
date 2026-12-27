@@ -328,7 +328,8 @@ export function orderKeyForTime(gameId: number, period: number, clockSeconds: nu
   const events = store.statEvents.forGame(gameId).filter(e => !excludeIds.includes(e.id)).sort(byOrder);
   const t = gameTime({ period, clockSeconds });
   let i = events.length - 1;
-  while (i >= 0 && gameTime(events[i]) > t) i--;
+  // At 0:00 it goes before "End of Q2", not after it: that play closes the period.
+  while (i >= 0 && (gameTime(events[i]) > t || (gameTime(events[i]) === t && events[i].eventType === "period_end"))) i--;
   const anchor = events[i];
   const next = events[i + 1];
   if (!anchor) return next ? next.orderKey - 1 : KEY_STEP;

@@ -56,6 +56,10 @@ import {
 const FG_SHOT_TYPES = new Set<StatEventType>(['2ptm', '2pta', '3ptm', '3pta']);
 
 // Point value a given FG stat button represents, or null for non-FG stats.
+// Shots and free throws can be given to the team until someone knows who took them.
+function canGoToTeam(type: string): boolean {
+  return ['2ptm', '2pta', '3ptm', '3pta', 'ftm', 'fta'].includes(type);
+}
 function fgShotValue(type: StatEventType): 2 | 3 | null {
   if (type === '2ptm' || type === '2pta') return 2;
   if (type === '3ptm' || type === '3pta') return 3;
@@ -126,6 +130,8 @@ export default function GameCapture() {
   const [selectedPlayerId, setSelectedPlayerId] = useState<number | null>(null);
   const [selectedTeamId, setSelectedTeamId] = useState<number | null>(null);
   const [pendingShot, setPendingShot] = useState<PendingShot | null>(null);
+  // "1PT" was tapped: waiting for the team or player it belongs to.
+  const [onePoint, setOnePoint] = useState(false);
   const [followUp, setFollowUp] = useState<FollowUp | null>(null);
   // Full-court Pro tucks the play-by-play into a slide-in panel.
   const [playsOpen, setPlaysOpen] = useState(false);
@@ -694,7 +700,7 @@ export default function GameCapture() {
     made: lastFg.eventType.endsWith('m'), tags: (lastFg as { qualifiers?: string[] }).qualifiers ?? [],
   } : null;
   // Shots given to the team because nobody saw who took them, still to be assigned.
-  const unassignedShots = new Set(evAsc.filter(e => e.playerId == null && fgShotValue(e.eventType as StatEventType) != null).map(e => e.id));
+  const unassignedShots = new Set(evAsc.filter(e => e.playerId == null && canGoToTeam(e.eventType)).map(e => e.id));
   // While the banner is asking, the same buttons aren't shown twice.
   const askingType = (followUp?.kind === 'assist' || followUp?.kind === 'rebound') && !!followUp.askType;
   const tagShot = async (shotId: number, qualifiers: string[]) => {
@@ -733,6 +739,7 @@ export default function GameCapture() {
   };
 
   const handleFullCourtTap = (point: FullPoint) => {
+    setOnePoint(false);
     setFollowUp(null);
     const stored = fullToStored(point);
     // The basket tapped says which team shot — unless a player is already
@@ -743,6 +750,7 @@ export default function GameCapture() {
   };
 
   const handleCourtTap = (point: CourtPoint) => {
+    setOnePoint(false);
     setFollowUp(null);
     const call = classifyShot(point);
     // Re-tapping just moves the spot; keep a result that was already chosen.
@@ -753,7 +761,29 @@ export default function GameCapture() {
     }));
   };
 
+  // One point with no free-throw sequence: missed at the time, or added by the
+  // officials at a break. Between periods it belongs to the one that just ended.
+  const recordOnePoint = (teamId: number, playerId: number | null) => {
+    setOnePoint(false);
+    const atBreak = game.currentPeriod > 1 && !evAsc.some(e => e.period === game.currentPeriod);
+    void handleStat('ftm' as StatEventType, 1, {
+      teamId, playerId, ...(atBreak ? { period: game.currentPeriod - 1, clockSeconds: 0, retro: true } : {}),
+    }, { next: null }).then(ok => {
+      if (!ok) return;
+      setSelectedPlayerId(null);
+      setSelectedTeamId(null);
+      // It sits before "End of Q2", so it isn't the last play and Undo won't reach it.
+      if (atBreak) toast.success(`1 point to ${teamId === homeTeam.id ? homeTeam.abbreviation : awayTeam.abbreviation} at the end of ${gamePeriodLabel(game.currentPeriod - 1, game.periodCount)}. To change or remove it, open Plays.`, { duration: 7000 });
+    });
+  };
+  const handleOnePoint = () => {
+    setFollowUp(null);
+    if (selectedPlayerId != null && selectedTeamId != null) recordOnePoint(selectedTeamId, selectedPlayerId);
+    else setOnePoint(true);
+  };
+
   const handleShotWithoutLocation = (value: 2 | 3) => {
+    setOnePoint(false);
     setFollowUp(null);
     setPendingShot({ tap: null, teamId: null, value, zone: null, label: 'No location', metres: null, made: null });
   };
@@ -769,6 +799,7 @@ export default function GameCapture() {
 
   const handlePlayerTap = (teamId: number, playerId: number) => {
     if (subMode && subMode.teamId === teamId) { handleSubstitute(teamId, playerId); return; }
+    if (onePoint && !pendingShot) { recordOnePoint(teamId, playerId); return; }
     if (pendingShot && pendingShot.made != null) {
       // The shot was only waiting for its shooter.
       if (pendingShot.teamId != null && pendingShot.teamId !== teamId) {
@@ -877,6 +908,7 @@ export default function GameCapture() {
   };
 
   const handleUndo = async () => {
+    setOnePoint(false);
     setFollowUp(null);
     setFtSeq(null);
     const lastEvent = statEvents?.[0];
@@ -1136,7 +1168,7 @@ export default function GameCapture() {
         warnings = res.warnings ?? [];
       } else {
         const isShot = fgShotValue(a.type as StatEventType) != null;
-        if (a.type !== 'timeout' && a.playerId == null && !(isShot && a.teamShot)) { toast.error("Pick the player"); return; }
+        if (a.type !== 'timeout' && a.playerId == null && !(canGoToTeam(a.type) && a.teamShot)) { toast.error("Pick the player"); return; }
         const tags = isShot ? shotTagsFor(a.type as StatEventType, a.tags) : [];
         await localApi(`/api/games/${gameId}/stats`, 'POST', {
           teamId: a.teamId, playerId: a.type === 'timeout' ? null : a.playerId, period: a.period, clockSeconds, eventType: a.type,
@@ -1424,10 +1456,21 @@ export default function GameCapture() {
           <Button variant="ghost" size="sm" className="px-3" onClick={() => setPendingShot(null)}>Cancel</Button>
         </>)
     : null;
-  const promptBanner = shooterBanner ?? followUpBar;
+  const onePointBanner = onePoint && !pendingShot
+    ? bar('amber', 'one-point-banner', 'one-point', '1PT: who gets the point?',
+        <>Tap the player, or give it to the team. You can pick the player later in Plays.</>, <>
+          {[awayTeam, homeTeam].map(t => (
+            <Button key={t.id} variant="outline" size="sm" className="px-3 font-bold" data-testid={`one-point-${t.isHome ? 'home' : 'away'}`}
+              onClick={() => recordOnePoint(t.id, null)}>{t.abbreviation} team</Button>
+          ))}
+          <Button variant="ghost" size="sm" className="px-3" onClick={() => setOnePoint(false)}>Cancel</Button>
+        </>)
+    : null;
+  const promptBanner = shooterBanner ?? onePointBanner ?? followUpBar;
 
   // Which team's on-court players are being asked for right now.
   const awaiting = (teamId: number) => {
+    if (onePoint && !pendingShot) return true;
     if (pendingShot) return !isLite && pendingShot.made != null && (pendingShot.teamId == null || pendingShot.teamId === teamId);
     if (ftSeq || !followUp) return false;
     return followUp.kind === 'rebound' || followUp.teamId === teamId;
@@ -1683,7 +1726,7 @@ export default function GameCapture() {
                       Now pick the shooter, as asked above.
                     </div>
                   )
-                ) : followUpBar ? (
+                ) : followUpBar || onePoint ? (
                   <div className="h-full flex items-center justify-center text-xs text-muted-foreground text-center px-2">
                     Answer the question above first.
                   </div>
@@ -1698,6 +1741,7 @@ export default function GameCapture() {
                     </span>
                     <span className="flex items-center gap-1.5 text-[11px]">
                       Didn't see where?
+                      <button type="button" className="px-2 py-0.5 rounded-md border border-border hover:bg-accent font-semibold text-foreground" onClick={handleOnePoint} data-testid="shot-noloc-1">1PT</button>
                       <button type="button" className="px-2 py-0.5 rounded-md border border-border hover:bg-accent font-semibold text-foreground" onClick={() => handleShotWithoutLocation(2)} data-testid="shot-noloc-2">2PT</button>
                       <button type="button" className="px-2 py-0.5 rounded-md border border-border hover:bg-accent font-semibold text-foreground" onClick={() => handleShotWithoutLocation(3)} data-testid="shot-noloc-3">3PT</button>
                     </span>
@@ -2429,7 +2473,7 @@ export default function GameCapture() {
                       <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground mb-1.5">Player</div>
                       <div className="flex flex-wrap gap-1.5">
                         {sorted(teamPlayers).map(p => playerChip(p, addPlay.playerId, id => setAddPlay({ ...addPlay, playerId: id, teamShot: false }), 'add-play-player'))}
-                        {shotValue != null && (
+                        {canGoToTeam(addPlay.type) && (
                           <button type="button" className={chip(addPlay.teamShot)} data-testid="add-play-team-shot"
                             onClick={() => setAddPlay({ ...addPlay, playerId: null, teamShot: !addPlay.teamShot })}>Not sure who</button>
                         )}
