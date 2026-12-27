@@ -61,3 +61,26 @@ test("a dunk labelled after the basket keeps its place, points, assist and spot,
   const feed = store.playByPlay.forGame(game.id).map((p: any) => p.eventText);
   assert.ok(feed.some((t: string) => /dunk/.test(t)), `the play-by-play says dunk: ${feed.join(" | ")}`);
 });
+
+test("a basket given to the team counts at once, and moves to the player when assigned", async () => {
+  const app = await newApp();
+  const { store } = app;
+  const call = (method: string, path: string, body?: unknown) => app.handleLocalRequest(method, path, body);
+  const game = store.games.create({ status: "active", date: "2026-12-27", captureMode: "complex", periodCount: 4, periodDurationMins: 10, currentPeriod: 1, clockSeconds: 400 });
+  const home = store.teams.create({ gameId: game.id, isHome: true, name: "Blanco", abbreviation: "BLA" });
+  store.teams.create({ gameId: game.id, isHome: false, name: "Noir", abbreviation: "NOI" });
+  const scorer = store.players.create({ teamId: home.id, jerseyNumber: "7", firstName: "P", lastName: "One", isStarter: true, isActive: true });
+  const res = await call("POST", `/api/games/${game.id}/stats`,
+    { teamId: home.id, playerId: null, period: 1, clockSeconds: 400, eventType: "2ptm", value: 2, shotX: 6, shotY: 50, shotZone: "rim" });
+  const box = async () => {
+    const { home: h } = (await call("GET", `/api/games/${game.id}/box-score`)).body;
+    return { score: h.totalPoints, total: h.teamTotals.points, team: h.teamLine.points, player: h.players[0].points };
+  };
+  assert.deepEqual(await box(), { score: 2, total: 2, team: 2, player: 0 });
+
+  assert.equal((await call("PATCH", `/api/stats/${res.body.statEvent.id}`, { teamId: home.id, playerId: scorer.id })).status, 200);
+  assert.deepEqual(await box(), { score: 2, total: 2, team: 0, player: 2 });
+  const [shot, ...rest] = store.statEvents.forGame(game.id);
+  assert.equal(rest.length, 0);
+  assert.deepEqual([shot.playerId, shot.shotX, shot.clockSeconds], [scorer.id, 6, 400]);
+});
