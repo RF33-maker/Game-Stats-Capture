@@ -92,7 +92,9 @@ type PendingShot = {
 // simply dismisses it.
 type FollowUp =
   // Assist after a make (the shooter's team); rebound after a miss (teamId = the shooting team).
-  | { kind: 'assist' | 'rebound'; teamId: number; shooterId: number | null; blocked?: boolean; andOneTaken?: boolean }
+  | { kind: 'assist' | 'rebound'; teamId: number; shooterId: number | null; blocked?: boolean; andOneTaken?: boolean;
+      // The shot whose type is still to be said. Tapping a player answers the assist / rebound and skips it.
+      askType?: { shotId: number; tags: string[] } }
   // Who blocked it (the defending team), then back to the rebound.
   | { kind: 'block'; teamId: number; shotTeamId: number; shooterId: number | null }
   // After a turnover: who stole it. After a steal: who lost it.
@@ -406,7 +408,7 @@ export default function GameCapture() {
     const isFgShot = FG_SHOT_TYPES.has(eventType);
 
     try {
-      await recordStat.mutateAsync({
+      const recorded = await recordStat.mutateAsync({
         gameId,
         data: {
           teamId: selectedTeamId,
@@ -439,11 +441,16 @@ export default function GameCapture() {
         else if (after.total === rules.foulLimit - 1) toast.warning(`${playerName(eventPlayerId)} is on ${after.total} fouls`);
       }
 
+      // A 2 recorded without a type: ask, ahead of the assist or rebound. It
+      // holds the shot itself, so a quick tap can't label the one before.
+      const shotTags: string[] = ftData?.qualifiers ?? [];
+      const askType = detail && fgShotValue(eventType) === 2 && !shotTags.some(q => q !== 'fastbreak')
+        ? { shotId: recorded.statEvent.id, tags: shotTags } : undefined;
       // Offer the natural next step (see FollowUp).
       if (opts?.next !== undefined) setFollowUp(opts.next);
       else if (!loadSettings().followUpPrompts || eventTeamId == null) setFollowUp(null);
-      else if (eventType === '2ptm' || eventType === '3ptm') setFollowUp({ kind: 'assist', teamId: eventTeamId, shooterId: eventPlayerId });
-      else if (eventType === '2pta' || eventType === '3pta') setFollowUp({ kind: 'rebound', teamId: eventTeamId, shooterId: eventPlayerId });
+      else if (eventType === '2ptm' || eventType === '3ptm') setFollowUp({ kind: 'assist', teamId: eventTeamId, shooterId: eventPlayerId, askType });
+      else if (eventType === '2pta' || eventType === '3pta') setFollowUp({ kind: 'rebound', teamId: eventTeamId, shooterId: eventPlayerId, askType });
       else if (eventType === 'tov' && eventPlayerId != null) setFollowUp({ kind: 'steal', teamId: otherTeamId(eventTeamId) });
       else if (eventType === 'stl') setFollowUp({ kind: 'turnover', teamId: otherTeamId(eventTeamId) });
       else setFollowUp(null);
@@ -677,17 +684,18 @@ export default function GameCapture() {
   };
 
   // The type of a shot is often only clear once it's gone in, so the buttons
-  // stay up for the shot just recorded until the next play.
-  const lastPlay = evAsc[evAsc.length - 1];
-  const lastShotValue = lastPlay && !ftSeq ? fgShotValue(lastPlay.eventType as StatEventType) : null;
-  const lastShot = lastPlay && lastShotValue ? {
-    id: lastPlay.id, playerId: lastPlay.playerId ?? null, value: lastShotValue,
-    made: lastPlay.eventType.endsWith('m'), tags: (lastPlay as { qualifiers?: string[] }).qualifiers ?? [],
+  // stay up for the last shot, through its assist or rebound, until the next one.
+  const lastFg = [...evAsc].reverse().find(e => e.period === game.currentPeriod && fgShotValue(e.eventType as StatEventType) != null);
+  const lastShot = lastFg ? {
+    id: lastFg.id, playerId: lastFg.playerId ?? null, value: fgShotValue(lastFg.eventType as StatEventType)!,
+    made: lastFg.eventType.endsWith('m'), tags: (lastFg as { qualifiers?: string[] }).qualifiers ?? [],
   } : null;
-  const tagLastShot = async (qualifiers: string[]) => {
-    if (!lastShot || updateStat.isPending) return;
+  // While the banner is asking, the same buttons aren't shown twice.
+  const askingType = (followUp?.kind === 'assist' || followUp?.kind === 'rebound') && !!followUp.askType;
+  const tagShot = async (shotId: number, qualifiers: string[]) => {
+    if (updateStat.isPending) return;
     try {
-      await updateStat.mutateAsync({ statEventId: lastShot.id, data: { qualifiers } as never });
+      await updateStat.mutateAsync({ statEventId: shotId, data: { qualifiers } as never });
       invalidateData();
     } catch {
       toast.error("Couldn't change the shot type");
@@ -1288,9 +1296,9 @@ export default function GameCapture() {
     );
   };
   // "Tap the RHK player": the team's abbreviation in its own colour.
-  const tapTeam = (teamId: number, what = 'player') => {
+  const tapTeam = (teamId: number, what = 'player', midSentence = false) => {
     const t = teamId === homeTeam.id ? homeTeam : awayTeam;
-    return <>Tap the <span className="font-black" style={{ color: teamTextColor(t.colorPrimary, appSurface()) }}>{t.abbreviation}</span> {what}</>;
+    return <>{midSentence ? 'tap' : 'Tap'} the <span className="font-black" style={{ color: teamTextColor(t.colorPrimary, appSurface()) }}>{t.abbreviation}</span> {what}</>;
   };
   const skip = (label: string) => (
     <Button variant="ghost" size="sm" className="px-3" onClick={() => setFollowUp(null)} data-testid="follow-up-skip">{label}</Button>
@@ -1314,7 +1322,28 @@ export default function GameCapture() {
   } else if (followUp) {
     const f = followUp;
     const who = abbr(f.teamId);
-    if (f.kind === 'assist') followUpBar = bar('sky', 'follow-up', f.kind, 'Who assisted?', <>{tapTeam(f.teamId, 'player who passed it')}.{!f.andOneTaken && ' Fouled on the play? Choose And one.'}</>, <>
+    if ((f.kind === 'assist' || f.kind === 'rebound') && f.askType) {
+      const ask = f.askType;
+      const answer = (tag: string | null) => {
+        setFollowUp({ ...f, askType: undefined });
+        if (tag) void tagShot(ask.shotId, [...ask.tags, tag]);
+      };
+      const typeBtn = ([tag, label]: readonly [string, string], big: boolean) => (
+        <Button key={tag} variant="outline" size="sm" className={big ? 'px-3 font-bold' : 'h-7 px-2 text-xs'} disabled={updateStat.isPending}
+          onClick={() => answer(tag === 'jump' ? null : tag)} data-testid={`ask-type-${tag}`}>{label}</Button>
+      );
+      followUpBar = bar('sky', 'follow-up', 'shot-type', 'What type of shot?',
+        f.kind === 'assist' ? <>Or {tapTeam(f.teamId, 'player who assisted', true)}.</> : <>Or tap the player who got the rebound.</>,
+        <div className="flex flex-col items-end gap-1.5">
+          <div className="flex flex-wrap justify-end gap-1.5">
+            {typeBtn(['jump', 'Jump shot'], true)}
+            {SHOT_TAGS_2PT.slice(0, SHOT_TAGS_2PT_COMMON).map(t => typeBtn(t, true))}
+          </div>
+          <div className="flex flex-wrap justify-end gap-1.5">
+            {SHOT_TAGS_2PT.slice(SHOT_TAGS_2PT_COMMON).map(t => typeBtn(t, false))}
+          </div>
+        </div>);
+    } else if (f.kind === 'assist') followUpBar = bar('sky', 'follow-up', f.kind, 'Who assisted?', <>{tapTeam(f.teamId, 'player who passed it')}.{!f.andOneTaken && ' Fouled on the play? Choose And one.'}</>, <>
         {f.shooterId != null && !f.andOneTaken && (
           <Button variant="outline" size="sm" className="px-3 font-bold border-purple-400/70 text-purple-200 hover:bg-purple-500/20" data-testid="follow-up-and1"
             title="The shooter was fouled on the shot and the basket counts: 1 free throw"
@@ -1567,7 +1596,7 @@ export default function GameCapture() {
                 ) : (
                   <span className="sa-eyebrow-muted whitespace-nowrap">Tap the court to record a shot</span>
                 )}
-                {(pendingShot || lastShot) && detail && (() => {
+                {(pendingShot || lastShot) && detail && !askingType && (() => {
                   const tags = (pendingShot ? pendingShot.tags : lastShot?.tags) ?? [];
                   const on = tags.includes('fastbreak');
                   return (
@@ -1576,7 +1605,7 @@ export default function GameCapture() {
                       onClick={() => {
                         const next = on ? tags.filter(x => x !== 'fastbreak') : [...tags, 'fastbreak'];
                         if (pendingShot) setPendingShot({ ...pendingShot, tags: next });
-                        else void tagLastShot(next);
+                        else if (lastShot) void tagShot(lastShot.id, next);
                       }}>
                       Fast break
                     </button>
@@ -1593,7 +1622,7 @@ export default function GameCapture() {
               {/* Shot type: most common first and biggest; no pick = jump shot. One
                   type per shot; fast break (above) sits on top of any. */}
               {pendingShot ? shotTypeButtons(pendingShot.value, pendingShot.tags ?? [], tags => setPendingShot({ ...pendingShot, tags }))
-                : lastShot && shotTypeButtons(lastShot.value, lastShot.tags, tags => void tagLastShot(tags), updateStat.isPending)}
+                : lastShot && !askingType && shotTypeButtons(lastShot.value, lastShot.tags, tags => void tagShot(lastShot.id, tags), updateStat.isPending)}
 
               {fullCourt ? (
                 <FullCourt
