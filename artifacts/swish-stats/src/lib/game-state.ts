@@ -204,6 +204,7 @@ export const SHOT_TYPES = [
   ["tip", "Tip-in"],
   ["floater", "Floater"],
   ["dunk", "Dunk"],
+  ["putback_dunk", "Putback dunk"],
   ["pullup", "Pull-up"],
   ["turnaround", "Turnaround"],
   ["reverse_layup", "Reverse layup"],
