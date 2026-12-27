@@ -62,6 +62,12 @@ function fgShotValue(type: StatEventType): 2 | 3 | null {
   return null;
 }
 
+// The tags that make sense for a shot worth this much: a three isn't a layup.
+function shotTagsFor(type: StatEventType, tags: string[]): string[] {
+  const options = fgShotValue(type) === 2 ? SHOT_TAGS_2PT : SHOT_TAGS_3PT;
+  return tags.filter(t => t === 'fastbreak' || options.some(([k]) => k === t));
+}
+
 // A shot the scorer has started in Pro. It completes as soon as both a result
 // and a shooter are known, in whichever order the scorer gives them.
 type PendingShot = {
@@ -142,7 +148,7 @@ export default function GameCapture() {
   // Substitution flow: tapping a bench player arms it, then tapping an
   // on-court player on the same team completes the swap.
   const [subMode, setSubMode] = useState<{ teamId: number; benchPlayerId: number } | null>(null);
-  const [editForm, setEditForm] = useState<{ eventType: StatEventType; teamId: number | null; playerId: number | null; shotZone: string | null; shotX: number | null; shotY: number | null; period: number; clock: string }>({ eventType: '2ptm' as StatEventType, teamId: null, playerId: null, shotZone: null, shotX: null, shotY: null, period: 1, clock: '' });
+  const [editForm, setEditForm] = useState<{ eventType: StatEventType; teamId: number | null; playerId: number | null; shotZone: string | null; shotX: number | null; shotY: number | null; period: number; clock: string; tags: string[] }>({ eventType: '2ptm' as StatEventType, teamId: null, playerId: null, shotZone: null, shotX: null, shotY: null, period: 1, clock: '', tags: [] });
   const [finalizeDialogOpen, setFinalizeDialogOpen] = useState(false);
   // Non-blocking prompt shown after a period ends or a timeout is called,
   // listing plays flagged "needs review" in the relevant period so the
@@ -655,7 +661,7 @@ export default function GameCapture() {
     }
     const type = `${value}pt${made ? 'm' : 'a'}` as StatEventType;
     // The court tap can change a 2 into a 3 after a shot type was chosen; a three isn't a layup.
-    const tags = (shot.tags ?? []).filter(t => value === 2 || t === 'fastbreak');
+    const tags = shotTagsFor(type, shot.tags ?? []);
     void handleStat(type, made ? value : 0, {
       teamId: who.teamId, playerId: who.playerId, ...location,
       ...(tags.length ? { qualifiers: tags } : {}),
@@ -668,6 +674,49 @@ export default function GameCapture() {
   const handleTeamRebound = (teamId: number) => {
     const shootingTeamId = followUp?.kind === 'rebound' ? followUp.teamId : (possessions?.currentPossessionTeamId ?? null);
     void handleStat((teamId === shootingTeamId ? 'oreb' : 'dreb') as StatEventType, 0, { teamId, playerId: null }, { next: null });
+  };
+
+  // The type of a shot is often only clear once it's gone in, so the buttons
+  // stay up for the shot just recorded until the next play.
+  const lastPlay = evAsc[evAsc.length - 1];
+  const lastShotValue = lastPlay && !ftSeq ? fgShotValue(lastPlay.eventType as StatEventType) : null;
+  const lastShot = lastPlay && lastShotValue ? {
+    id: lastPlay.id, playerId: lastPlay.playerId ?? null, value: lastShotValue,
+    made: lastPlay.eventType.endsWith('m'), tags: (lastPlay as { qualifiers?: string[] }).qualifiers ?? [],
+  } : null;
+  const tagLastShot = async (qualifiers: string[]) => {
+    if (!lastShot || updateStat.isPending) return;
+    try {
+      await updateStat.mutateAsync({ statEventId: lastShot.id, data: { qualifiers } as never });
+      invalidateData();
+    } catch {
+      toast.error("Couldn't change the shot type");
+    }
+  };
+  // Most common first and biggest; no pick = jump shot. One type per shot; fast
+  // break sits on top of any.
+  const shotTypeButtons = (value: 2 | 3, tags: string[], onChange: (tags: string[]) => void, busy = false) => {
+    if (value === 3 && !detail) return null;
+    const options = value === 2 ? SHOT_TAGS_2PT : SHOT_TAGS_3PT;
+    const common = value === 2 ? SHOT_TAGS_2PT_COMMON : options.length;
+    const btn = (tag: string, label: string, big: boolean) => {
+      const on = tags.includes(tag);
+      return (
+        <button key={tag} type="button" data-testid={`shot-tag-${tag}`} aria-pressed={on} disabled={busy}
+          onClick={() => onChange([...tags.filter(x => x === 'fastbreak'), ...(on ? [] : [tag])])}
+          className={`rounded-md border font-semibold ${big ? 'h-8 px-3 text-sm' : 'h-6 px-2 text-[11px]'} ${on ? 'border-primary bg-primary/15 text-primary' : big ? 'border-[hsl(var(--border-strong))] text-foreground hover:bg-accent' : 'border-border text-muted-foreground hover:bg-accent'}`}>
+          {label}
+        </button>
+      );
+    };
+    return (
+      <div className="flex flex-col gap-1 mb-2 shrink-0" data-testid="shot-tags">
+        <div className="flex flex-wrap gap-1">{options.slice(0, common).map(([k, l]) => btn(k, l, true))}</div>
+        {options.length > common && (
+          <div className="flex flex-wrap gap-1">{options.slice(common).map(([k, l]) => btn(k, l, false))}</div>
+        )}
+      </div>
+    );
   };
 
   const handleFullCourtTap = (point: FullPoint) => {
@@ -944,6 +993,7 @@ export default function GameCapture() {
       shotY: (ev as unknown as ShotEvent).shotY ?? null,
       period: ev.period,
       clock: formatClock(ev.clockSeconds),
+      tags: (ev as { qualifiers?: string[] }).qualifiers ?? [],
     });
   };
 
@@ -982,6 +1032,7 @@ export default function GameCapture() {
             shotZone: isFgShot ? editForm.shotZone : null,
             shotX: isFgShot ? editForm.shotX : null,
             shotY: isFgShot ? editForm.shotY : null,
+            ...(isFgShot ? { qualifiers: shotTagsFor(editForm.eventType, editForm.tags) } : {}),
           } as object),
         },
       });
@@ -1509,17 +1560,23 @@ export default function GameCapture() {
                       <span className="text-[11px] text-muted-foreground tabular-nums">{pendingShot.metres}m</span>
                     )}
                   </div>
+                ) : lastShot ? (
+                  <span className="text-xs font-semibold text-foreground truncate" data-testid="last-shot">
+                    Last shot: {playerName(lastShot.playerId)}, {lastShot.value}PT {lastShot.made ? 'made' : 'missed'}
+                  </span>
                 ) : (
                   <span className="sa-eyebrow-muted whitespace-nowrap">Tap the court to record a shot</span>
                 )}
-                {pendingShot && detail && (() => {
-                  const on = pendingShot.tags?.includes('fastbreak') ?? false;
+                {(pendingShot || lastShot) && detail && (() => {
+                  const tags = (pendingShot ? pendingShot.tags : lastShot?.tags) ?? [];
+                  const on = tags.includes('fastbreak');
                   return (
-                    <button type="button" data-testid="shot-tag-fastbreak"
+                    <button type="button" data-testid="shot-tag-fastbreak" disabled={!pendingShot && updateStat.isPending}
                       className={`h-7 px-2.5 rounded-md border text-xs font-bold shrink-0 ${on ? 'border-primary bg-primary/15 text-primary' : 'border-border text-muted-foreground hover:bg-accent'}`}
                       onClick={() => {
-                        const rest = (pendingShot.tags ?? []).filter(x => x !== 'fastbreak');
-                        setPendingShot({ ...pendingShot, tags: on ? rest : [...rest, 'fastbreak'] });
+                        const next = on ? tags.filter(x => x !== 'fastbreak') : [...tags, 'fastbreak'];
+                        if (pendingShot) setPendingShot({ ...pendingShot, tags: next });
+                        else void tagLastShot(next);
                       }}>
                       Fast break
                     </button>
@@ -1535,32 +1592,8 @@ export default function GameCapture() {
 
               {/* Shot type: most common first and biggest; no pick = jump shot. One
                   type per shot; fast break (above) sits on top of any. */}
-              {pendingShot && (pendingShot.value === 2 || detail) && (() => {
-                const options = pendingShot.value === 2 ? SHOT_TAGS_2PT : SHOT_TAGS_3PT;
-                const common = pendingShot.value === 2 ? SHOT_TAGS_2PT_COMMON : options.length;
-                const pick = (tag: string) => {
-                  const keep = (pendingShot.tags ?? []).filter(x => x === 'fastbreak');
-                  const on = pendingShot.tags?.includes(tag) ?? false;
-                  setPendingShot({ ...pendingShot, tags: on ? keep : [...keep, tag] });
-                };
-                const btn = (tag: string, label: string, big: boolean) => {
-                  const on = pendingShot.tags?.includes(tag) ?? false;
-                  return (
-                    <button key={tag} type="button" data-testid={`shot-tag-${tag}`} onClick={() => pick(tag)}
-                      className={`rounded-md border font-semibold ${big ? 'h-8 px-3 text-sm' : 'h-6 px-2 text-[11px]'} ${on ? 'border-primary bg-primary/15 text-primary' : big ? 'border-[hsl(var(--border-strong))] text-foreground hover:bg-accent' : 'border-border text-muted-foreground hover:bg-accent'}`}>
-                      {label}
-                    </button>
-                  );
-                };
-                return (
-                  <div className="flex flex-col gap-1 mb-2 shrink-0" data-testid="shot-tags">
-                    <div className="flex flex-wrap gap-1">{options.slice(0, common).map(([k, l]) => btn(k, l, true))}</div>
-                    {options.length > common && (
-                      <div className="flex flex-wrap gap-1">{options.slice(common).map(([k, l]) => btn(k, l, false))}</div>
-                    )}
-                  </div>
-                );
-              })()}
+              {pendingShot ? shotTypeButtons(pendingShot.value, pendingShot.tags ?? [], tags => setPendingShot({ ...pendingShot, tags }))
+                : lastShot && shotTypeButtons(lastShot.value, lastShot.tags, tags => void tagLastShot(tags), updateStat.isPending)}
 
               {fullCourt ? (
                 <FullCourt
@@ -1850,33 +1883,54 @@ export default function GameCapture() {
                   Currently: {editPbp.eventText}
                 </div>
 
-                <div>
-                  <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-2">Event type</div>
-                  <Select
-                    value={editForm.eventType}
-                    onValueChange={(v) => {
-                      const nextType = v as StatEventType;
-                      const nextShotValue = fgShotValue(nextType);
-                      // A location on the wrong side of the arc for the new
-                      // type can't be right any more — drop it.
-                      const keepLocation = nextShotValue != null && editForm.shotX != null && editForm.shotY != null
-                        && classifyStored({ shotX: editForm.shotX, shotY: editForm.shotY }, teamAttacksLeft(editForm.teamId, editPbp.period)).value === nextShotValue;
-                      setEditForm(keepLocation
-                        ? { ...editForm, eventType: nextType }
-                        : { ...editForm, eventType: nextType, shotZone: null, shotX: null, shotY: null });
-                    }}
-                  >
-                    <SelectTrigger className="bg-card border-[hsl(var(--border-strong))] text-foreground h-10">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent className="bg-card border-[hsl(var(--border-strong))] text-foreground">
-                      {eventTypeOptions.map(opt => (
-                        <SelectItem key={opt.value} value={opt.value} className="focus:bg-accent focus:text-foreground">
-                          {opt.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                <div className={isFgShot ? "grid grid-cols-2 gap-3" : undefined}>
+                  <div>
+                    <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-2">Event type</div>
+                    <Select
+                      value={editForm.eventType}
+                      onValueChange={(v) => {
+                        const nextType = v as StatEventType;
+                        const nextShotValue = fgShotValue(nextType);
+                        // A location on the wrong side of the arc for the new
+                        // type can't be right any more — drop it.
+                        const keepLocation = nextShotValue != null && editForm.shotX != null && editForm.shotY != null
+                          && classifyStored({ shotX: editForm.shotX, shotY: editForm.shotY }, teamAttacksLeft(editForm.teamId, editPbp.period)).value === nextShotValue;
+                        setEditForm(keepLocation
+                          ? { ...editForm, eventType: nextType }
+                          : { ...editForm, eventType: nextType, shotZone: null, shotX: null, shotY: null });
+                      }}
+                    >
+                      <SelectTrigger className="bg-card border-[hsl(var(--border-strong))] text-foreground h-10">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent className="bg-card border-[hsl(var(--border-strong))] text-foreground">
+                        {eventTypeOptions.map(opt => (
+                          <SelectItem key={opt.value} value={opt.value} className="focus:bg-accent focus:text-foreground">
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  {isFgShot && (
+                    <div>
+                      <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-2">Shot type</div>
+                      <Select
+                        value={shotTagsFor(editForm.eventType, editForm.tags).find(t => t !== 'fastbreak') ?? 'jump'}
+                        onValueChange={(v) => setEditForm({ ...editForm, tags: [...editForm.tags.filter(t => t === 'fastbreak'), ...(v === 'jump' ? [] : [v])] })}
+                      >
+                        <SelectTrigger className="bg-card border-[hsl(var(--border-strong))] text-foreground h-10" data-testid="edit-shot-type">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent className="bg-card border-[hsl(var(--border-strong))] text-foreground">
+                          <SelectItem value="jump" className="focus:bg-accent focus:text-foreground">Jump shot</SelectItem>
+                          {(fgShotValue(editForm.eventType) === 2 ? SHOT_TAGS_2PT : SHOT_TAGS_3PT).map(([k, label]) => (
+                            <SelectItem key={k} value={k} className="focus:bg-accent focus:text-foreground">{label}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
                 </div>
 
                 <div>

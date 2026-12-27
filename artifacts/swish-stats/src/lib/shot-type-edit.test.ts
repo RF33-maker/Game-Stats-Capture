@@ -1,0 +1,63 @@
+// Changing a shot's type after it was recorded (a dunk labelled once it's in).
+// Run: node --test src/lib/shot-type-edit.test.ts
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const vite = createRequire(import.meta.url).resolve("vite");
+const { build } = createRequire(vite)("esbuild") as typeof import("esbuild");
+
+async function newApp() {
+  const g = globalThis as any;
+  Object.defineProperty(g, "navigator", { value: { onLine: false }, configurable: true });
+  g.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  const code = (await build({
+    stdin: {
+      contents: `export * from "./local-store"; export { handleLocalRequest } from "./local-handler";`,
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)), loader: "ts",
+    },
+    bundle: true, write: false, format: "esm", platform: "node",
+    define: { "import.meta.env.VITE_LOCAL_MODE": '"true"', "import.meta.env": "{}" },
+    plugins: [{
+      name: "fakes",
+      setup(b) {
+        b.onResolve({ filter: /^\.\/(supabase|local-persist)$/ }, a => ({ path: a.path, namespace: "fake" }));
+        b.onLoad({ filter: /supabase$/, namespace: "fake" }, () => ({ contents: "export const supabase = {}; export const SUPABASE_CONFIGURED = false;" }));
+        b.onLoad({ filter: /local-persist$/, namespace: "fake" }, () => ({ contents: "export const readAll = async () => new Map(); export const scheduleWrite = () => {}; export const flush = async () => {}; export const clearAll = async () => {}; export const requestPersistence = async () => true;" }));
+      },
+    }],
+  })).outputFiles[0].text;
+  const app = await import(`data:text/javascript,${encodeURIComponent(code)}`);
+  await app.store.hydrate();
+  app.setOutboxEnabled(true);
+  return app;
+}
+
+test("a dunk labelled after the basket keeps its place, points, assist and spot, and is sent", async () => {
+  const app = await newApp();
+  const { store } = app;
+  const call = (method: string, path: string, body?: unknown) => app.handleLocalRequest(method, path, body);
+  const game = store.games.create({ status: "active", date: "2026-12-27", captureMode: "complex", periodCount: 4, periodDurationMins: 10, currentPeriod: 1, clockSeconds: 400 });
+  const home = store.teams.create({ gameId: game.id, isHome: true, name: "Blanco", abbreviation: "BLA" });
+  store.teams.create({ gameId: game.id, isHome: false, name: "Noir", abbreviation: "NOI" });
+  const [a, b] = ["One", "Two"].map(lastName => store.players.create({ teamId: home.id, jerseyNumber: "1", firstName: "P", lastName, isStarter: true, isActive: true }));
+  const play = (body: object) => call("POST", `/api/games/${game.id}/stats`, { teamId: home.id, period: 1, clockSeconds: 400, ...body });
+  await play({ playerId: a.id, eventType: "2ptm", value: 2, shotX: 6, shotY: 50, shotZone: "rim", qualifiers: ["fastbreak"] });
+  const shot = store.statEvents.forGame(game.id)[0];
+  await play({ playerId: b.id, eventType: "ast", value: 0 });
+
+  const res = await call("PATCH", `/api/stats/${shot.id}`, { qualifiers: ["fastbreak", "dunk"] });
+  assert.equal(res.status, 200);
+
+  const plays = store.statEvents.forGame(game.id).sort(app.byOrder);
+  assert.deepEqual(plays.map((e: any) => e.eventType), ["2ptm", "ast"], "still before its assist, and only counted once");
+  const { value, shotX, shotY, playerId, qualifiers, clockSeconds } = plays[0];
+  assert.deepEqual({ value, shotX, shotY, playerId, qualifiers, clockSeconds },
+    { value: 2, shotX: 6, shotY: 50, playerId: a.id, qualifiers: ["fastbreak", "dunk"], clockSeconds: 400 });
+  const ops = store.outbox.list().filter((i: any) => i.table === "stat_events").map((i: any) => [i.uid, i.op]);
+  assert.ok(ops.some(([uid, op]: string[]) => uid === shot.uid && op !== "review"), "the old copy is accounted for");
+  assert.ok(ops.some(([uid, op]: string[]) => uid === plays[0].uid && op === "insert"), "the labelled shot is queued for the server");
+  const feed = store.playByPlay.forGame(game.id).map((p: any) => p.eventText);
+  assert.ok(feed.some((t: string) => /dunk/.test(t)), `the play-by-play says dunk: ${feed.join(" | ")}`);
+});
