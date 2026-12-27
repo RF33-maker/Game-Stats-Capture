@@ -84,3 +84,18 @@ test("a basket given to the team counts at once, and moves to the player when as
   assert.equal(rest.length, 0);
   assert.deepEqual([shot.playerId, shot.shotX, shot.clockSeconds], [scorer.id, 6, 400]);
 });
+
+test("a basket added later keeps its shot type, and can go to the team", async () => {
+  const app = await newApp();
+  const { store } = app;
+  const game = store.games.create({ status: "active", date: "2026-12-27", captureMode: "complex", periodCount: 4, periodDurationMins: 10, currentPeriod: 1, clockSeconds: 300 });
+  const home = store.teams.create({ gameId: game.id, isHome: true, name: "Blanco", abbreviation: "BLA" });
+  store.teams.create({ gameId: game.id, isHome: false, name: "Noir", abbreviation: "NOI" });
+  const res = await app.handleLocalRequest("POST", `/api/games/${game.id}/stats`,
+    { teamId: home.id, playerId: null, period: 1, clockSeconds: 420, eventType: "2ptm", value: 2, retro: true, qualifiers: ["fastbreak", "putback_dunk"] });
+  assert.equal(res.status, 201);
+  assert.deepEqual(res.body.statEvent.qualifiers, ["fastbreak", "putback_dunk"]);
+  assert.equal(res.body.playByPlay.homeScore, 2);
+  assert.match(res.body.playByPlay.eventText, /BLA made 2-pt putback dunk \(fast break\)/);
+  assert.equal(store.games.get(game.id).clockSeconds, 300, "the live clock is left alone");
+});
