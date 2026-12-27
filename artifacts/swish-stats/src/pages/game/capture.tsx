@@ -654,7 +654,7 @@ export default function GameCapture() {
     return { value: call.value, zone: call.zone, label: call.label, metres: distanceMetresStored(stored, left) };
   };
 
-  const recordShot = (shot: PendingShot, made: boolean, who: { teamId: number; playerId: number }) => {
+  const recordShot = (shot: PendingShot, made: boolean, who: { teamId: number; playerId: number | null }) => {
     const left = teamAttacksLeft(who.teamId);
     let value = shot.value;
     let location: Record<string, unknown> = {};
@@ -672,7 +672,8 @@ export default function GameCapture() {
     void handleStat(type, made ? value : 0, {
       teamId: who.teamId, playerId: who.playerId, ...location,
       ...(tags.length ? { qualifiers: tags } : {}),
-    });
+      // Nobody saw who took it: don't ask who assisted or what type it was. A miss still has a rebound.
+    }, who.playerId == null ? { next: made || !loadSettings().followUpPrompts ? null : { kind: 'rebound', teamId: who.teamId, shooterId: null } } : undefined);
   };
 
   // A rebound nobody secured (out of bounds, a foul on the rebound, the ball
@@ -687,9 +688,11 @@ export default function GameCapture() {
   // stay up for the last shot, through its assist or rebound, until the next one.
   const lastFg = [...evAsc].reverse().find(e => e.period === game.currentPeriod && fgShotValue(e.eventType as StatEventType) != null);
   const lastShot = lastFg ? {
-    id: lastFg.id, playerId: lastFg.playerId ?? null, value: fgShotValue(lastFg.eventType as StatEventType)!,
+    id: lastFg.id, playerId: lastFg.playerId ?? null, team: lastFg.teamId === homeTeam.id ? homeTeam.abbreviation : awayTeam.abbreviation, value: fgShotValue(lastFg.eventType as StatEventType)!,
     made: lastFg.eventType.endsWith('m'), tags: (lastFg as { qualifiers?: string[] }).qualifiers ?? [],
   } : null;
+  // Shots given to the team because nobody saw who took them, still to be assigned.
+  const unassignedShots = new Set(evAsc.filter(e => e.playerId == null && fgShotValue(e.eventType as StatEventType) != null).map(e => e.id));
   // While the banner is asking, the same buttons aren't shown twice.
   const askingType = (followUp?.kind === 'assist' || followUp?.kind === 'rebound') && !!followUp.askType;
   const tagShot = async (shotId: number, qualifiers: string[]) => {
@@ -1406,8 +1409,15 @@ export default function GameCapture() {
   const shooterBanner = pendingShot && pendingShot.made != null && !isLite
     ? bar('amber', 'shot-banner', 'shooter',
         `${pendingShot.value}PT ${pendingShot.made ? 'made' : 'missed'} — who took the shot?`,
-        <>{pendingShot.teamId != null ? tapTeam(pendingShot.teamId, 'shooter') : <>Tap the shooter</>}</>,
-        <Button variant="ghost" size="sm" className="px-3" onClick={() => setPendingShot(null)}>Cancel</Button>)
+        <>{pendingShot.teamId != null ? tapTeam(pendingShot.teamId, 'shooter') : <>Tap the shooter</>}. Not sure? Give it to the team and pick the player later in Plays.</>, <>
+          {(pendingShot.teamId != null ? [pendingShot.teamId] : [awayTeam.id, homeTeam.id]).map(id => (
+            <Button key={id} variant="outline" size="sm" className="px-3 font-bold" data-testid={`shot-team-${id === homeTeam.id ? 'home' : 'away'}`}
+              onClick={() => recordShot(pendingShot, pendingShot.made!, { teamId: id, playerId: null })}>
+              {id === homeTeam.id ? homeTeam.abbreviation : awayTeam.abbreviation} team
+            </Button>
+          ))}
+          <Button variant="ghost" size="sm" className="px-3" onClick={() => setPendingShot(null)}>Cancel</Button>
+        </>)
     : null;
   const promptBanner = shooterBanner ?? followUpBar;
 
@@ -1547,6 +1557,9 @@ export default function GameCapture() {
               <Button size="sm" variant="outline" className="h-7 px-2.5 gap-1.5" onClick={() => setPlaysOpen(true)} data-testid="open-plays">
                 <ListOrdered className="w-4 h-4" /> Plays
                 {(pbp?.length ?? 0) > 0 && <span className="sa-num text-muted-foreground">{pbp!.length}</span>}
+                {unassignedShots.size > 0 && (
+                  <span className="rounded bg-amber-400 px-1.5 text-[11px] font-bold text-black" data-testid="unassigned-count">{unassignedShots.size} to assign</span>
+                )}
               </Button>
             </div>
           )}
@@ -1591,7 +1604,7 @@ export default function GameCapture() {
                   </div>
                 ) : lastShot ? (
                   <span className="text-xs font-semibold text-foreground truncate" data-testid="last-shot">
-                    Last shot: {playerName(lastShot.playerId)}, {lastShot.value}PT {lastShot.made ? 'made' : 'missed'}
+                    Last shot: {lastShot.playerId == null ? `${lastShot.team} team` : playerName(lastShot.playerId)}, {lastShot.value}PT {lastShot.made ? 'made' : 'missed'}
                   </span>
                 ) : (
                   <span className="sa-eyebrow-muted whitespace-nowrap">Tap the court to record a shot</span>
@@ -1812,6 +1825,9 @@ export default function GameCapture() {
                     <div className="text-muted-foreground leading-tight">
                       {entry.eventText}
                     </div>
+                    {entry.statEventId != null && unassignedShots.has(entry.statEventId) && (
+                      <span className="mt-1.5 inline-block rounded bg-amber-400 px-1.5 py-0.5 text-xs font-bold text-black" data-testid="assign-shot">Who took it?</span>
+                    )}
                   </div>
                   {editable && (
                     <button
