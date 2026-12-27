@@ -853,6 +853,7 @@ export async function handleLocalRequest(
       shotZone: string | null;
       shotX: number | null;
       shotY: number | null;
+      qualifiers: string[];
       needsReview: boolean;
     }>;
 
@@ -938,6 +939,7 @@ export async function handleLocalRequest(
       if (data.eventType !== undefined) changes.eventType = data.eventType;
       // Tags describe the original kind of event; they don't carry over to a different one.
       if (data.eventType !== undefined && data.eventType !== target.eventType) changes.qualifiers = [];
+      if (data.qualifiers !== undefined) changes.qualifiers = data.qualifiers.filter(q => /^[a-z0-9_]+$/.test(q)).slice(0, 6);
       if (data.period !== undefined) changes.period = data.period;
       if (data.clockSeconds !== undefined) changes.clockSeconds = data.clockSeconds;
       if (data.value !== undefined) changes.value = data.value;
