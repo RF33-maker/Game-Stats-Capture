@@ -134,7 +134,9 @@ export default function GameCapture() {
   const [ftSeq, setFtSeq] = useState<FtSeq | null>(null);
   // drawn = the prompt is about the player who was FOULED (FOUL DRAWN); otherwise about the one who fouled.
   // "Add a missed play": a play (or sub) added at a past game time. It never touches the live clock.
-  const [addPlay, setAddPlay] = useState<{ type: string; teamId: number | null; playerId: number | null; inPlayerId: number | null; period: number; clock: string } | null>(null);
+  const [addPlay, setAddPlay] = useState<{ type: string; teamId: number | null; playerId: number | null; inPlayerId: number | null; period: number; clock: string;
+    // A shot's type, and whether it goes to the team because nobody saw who took it.
+    tags: string[]; teamShot: boolean } | null>(null);
   const [addingPlay, setAddingPlay] = useState(false);
   // "Add a player": someone missed off the roster, added to the bench while the game is on.
   const [addRoster, setAddRoster] = useState<{ teamId: number } | null>(null);
@@ -1115,7 +1117,7 @@ export default function GameCapture() {
   ];
   const openAddPlay = () => {
     setPlaysOpen(false);
-    setAddPlay({ type: 'sub', teamId: null, playerId: null, inPlayerId: null, period: game.currentPeriod, clock: formatClock(nowClock()) });
+    setAddPlay({ type: 'sub', teamId: null, playerId: null, inPlayerId: null, period: game.currentPeriod, clock: formatClock(nowClock()), tags: [], teamShot: false });
   };
   const submitAddPlay = async () => {
     const a = addPlay;
@@ -1133,10 +1135,13 @@ export default function GameCapture() {
         });
         warnings = res.warnings ?? [];
       } else {
-        if (a.type !== 'timeout' && a.playerId == null) { toast.error("Pick the player"); return; }
+        const isShot = fgShotValue(a.type as StatEventType) != null;
+        if (a.type !== 'timeout' && a.playerId == null && !(isShot && a.teamShot)) { toast.error("Pick the player"); return; }
+        const tags = isShot ? shotTagsFor(a.type as StatEventType, a.tags) : [];
         await localApi(`/api/games/${gameId}/stats`, 'POST', {
           teamId: a.teamId, playerId: a.type === 'timeout' ? null : a.playerId, period: a.period, clockSeconds, eventType: a.type,
           value: a.type === '2ptm' ? 2 : a.type === '3ptm' ? 3 : a.type === 'ftm' ? 1 : 0, retro: true,
+          ...(tags.length ? { qualifiers: tags } : {}),
         });
       }
       invalidateData();
@@ -2332,6 +2337,7 @@ export default function GameCapture() {
         <DialogContent className="bg-card text-foreground border-border sm:max-w-[600px] max-h-[90dvh] overflow-y-auto" data-testid="add-play-dialog">
           {addPlay && (() => {
             const clockSecs = parseClock(addPlay.clock);
+            const shotValue = fgShotValue(addPlay.type as StatEventType);
             const chip = (on: boolean) => `px-3 py-1.5 rounded-lg border text-sm font-semibold transition-colors ${on ? 'border-primary bg-primary/15 text-foreground' : 'border-border text-muted-foreground hover:bg-accent'}`;
             const teamPlayers = addPlay.teamId != null ? (players ?? []).filter(p => p.teamId === addPlay.teamId && p.isActive) : [];
             const onCourtThen = addPlay.teamId != null && clockSecs != null
@@ -2356,11 +2362,11 @@ export default function GameCapture() {
                     <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground mb-1.5">When it happened</div>
                     <div className="flex items-center gap-2 flex-wrap">
                       {periods.map(p => (
-                        <button key={p} type="button" className={chip(addPlay.period === p)} onClick={() => setAddPlay({ ...addPlay, period: p, playerId: null, inPlayerId: null })}>
+                        <button key={p} type="button" className={chip(addPlay.period === p)} onClick={() => setAddPlay({ ...addPlay, period: p, playerId: null, inPlayerId: null, teamShot: false })}>
                           {gamePeriodLabel(p, game.periodCount)}
                         </button>
                       ))}
-                      <input value={addPlay.clock} onChange={e => setAddPlay({ ...addPlay, clock: e.target.value, playerId: null, inPlayerId: null })}
+                      <input value={addPlay.clock} onChange={e => setAddPlay({ ...addPlay, clock: e.target.value, playerId: null, inPlayerId: null, teamShot: false })}
                         inputMode="numeric" placeholder="7:42" aria-label="Clock when it happened" data-testid="add-play-clock"
                         className={`w-24 h-9 rounded-md border bg-card px-3 font-mono text-sm ${clockSecs == null ? 'border-destructive' : 'border-[hsl(var(--border-strong))]'}`} />
                       <span className="text-xs text-muted-foreground">on the game clock</span>
@@ -2371,16 +2377,33 @@ export default function GameCapture() {
                     <div className="flex flex-wrap gap-1.5">
                       {PLAY_TYPES.map(([key, label]) => (
                         <button key={key} type="button" className={chip(addPlay.type === key)} data-testid={`add-play-type-${key}`}
-                          onClick={() => setAddPlay({ ...addPlay, type: key, playerId: null, inPlayerId: null })}>{label}</button>
+                          onClick={() => setAddPlay({ ...addPlay, type: key, playerId: null, inPlayerId: null, teamShot: false })}>{label}</button>
                       ))}
                     </div>
                   </div>
+                  {shotValue != null && detail && (
+                    <div>
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground mb-1.5">Shot type <span className="normal-case font-medium">(leave empty for a jump shot)</span></div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[...(shotValue === 2 ? SHOT_TAGS_2PT : SHOT_TAGS_3PT), ['fastbreak', 'Fast break'] as const].map(([key, label]) => {
+                          const on = addPlay.tags.includes(key);
+                          // One type per shot; fast break sits on top of any.
+                          const others = addPlay.tags.filter(x => key === 'fastbreak' ? x !== key : x === 'fastbreak');
+                          return (
+                            <button key={key} type="button" aria-pressed={on} data-testid={`add-play-tag-${key}`}
+                              className={chip(on).replace('px-3 py-1.5', 'px-2.5 py-1')}
+                              onClick={() => setAddPlay({ ...addPlay, tags: on ? others : [...others, key] })}>{label}</button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                   <div>
                     <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground mb-1.5">Team</div>
                     <div className="flex gap-2">
                       {[awayTeam, homeTeam].map(t => (
                         <button key={t.id} type="button" className={chip(addPlay.teamId === t.id)} data-testid={`add-play-team-${t.isHome ? 'home' : 'away'}`}
-                          onClick={() => setAddPlay({ ...addPlay, teamId: t.id, playerId: null, inPlayerId: null })}>{t.abbreviation} · {t.name}</button>
+                          onClick={() => setAddPlay({ ...addPlay, teamId: t.id, playerId: null, inPlayerId: null, teamShot: false })}>{t.abbreviation} · {t.name}</button>
                       ))}
                     </div>
                   </div>
@@ -2405,7 +2428,11 @@ export default function GameCapture() {
                     <div>
                       <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground mb-1.5">Player</div>
                       <div className="flex flex-wrap gap-1.5">
-                        {sorted(teamPlayers).map(p => playerChip(p, addPlay.playerId, id => setAddPlay({ ...addPlay, playerId: id }), 'add-play-player'))}
+                        {sorted(teamPlayers).map(p => playerChip(p, addPlay.playerId, id => setAddPlay({ ...addPlay, playerId: id, teamShot: false }), 'add-play-player'))}
+                        {shotValue != null && (
+                          <button type="button" className={chip(addPlay.teamShot)} data-testid="add-play-team-shot"
+                            onClick={() => setAddPlay({ ...addPlay, playerId: null, teamShot: !addPlay.teamShot })}>Not sure who</button>
+                        )}
                       </div>
                     </div>
                   )}
