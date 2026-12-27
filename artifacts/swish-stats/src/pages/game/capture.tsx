@@ -2656,7 +2656,7 @@ function TeamPanel({
               title={subActive ? "Tap to sub this player out" : undefined}
               className={`flex items-center gap-2 px-2 xl:gap-4 xl:px-4 py-2 rounded-lg border-2 transition-all font-bold ${
                 subActive
-                  ? 'border-amber-400 bg-amber-50 hover:bg-amber-100 ring-2 ring-amber-200'
+                  ? 'border-amber-400 bg-amber-500/20 hover:bg-amber-500/30'
                   : isSelected
                   ? 'border-primary bg-primary/10'
                   : awaitingShooter
@@ -2709,14 +2709,14 @@ function TeamPanel({
                   title={isArmed ? "Tap an on-court player to sub in this player" : "Tap to substitute this player in"}
                   className={`w-full flex items-center gap-3 px-3 py-1.5 rounded-lg border transition-all select-none ${
                     isArmed
-                      ? 'border-amber-400 bg-amber-50 ring-2 ring-amber-300'
+                      ? 'border-amber-400 bg-amber-500/30 ring-2 ring-amber-400/40'
                       : 'border-transparent bg-secondary/60 hover:bg-accent'
                   }`}
                 >
-                  <div className={`text-sm font-black font-mono w-8 text-center ${isArmed ? 'text-amber-600' : 'text-muted-foreground'}`}>
+                  <div className={`text-sm font-black font-mono w-8 text-center ${isArmed ? 'text-foreground' : 'text-muted-foreground'}`}>
                     {p.jerseyNumber}
                   </div>
-                  <div className={`text-left flex-1 min-w-0 truncate text-sm tracking-tight uppercase ${isArmed ? 'text-amber-700' : 'text-muted-foreground'} ${fouls.get(p.id)?.out ? 'line-through' : ''}`}>
+                  <div className={`text-left flex-1 min-w-0 truncate text-sm tracking-tight uppercase ${isArmed ? 'text-foreground font-bold' : 'text-muted-foreground'} ${fouls.get(p.id)?.out ? 'line-through' : ''}`}>
                     {p.lastName}
                   </div>
                   <FoulPill fouls={fouls.get(p.id)} limit={foulLimit} small />
@@ -2726,8 +2726,8 @@ function TeamPanel({
           )}
         </div>
         {subActive && (
-          <div className="text-[9px] font-bold uppercase tracking-wider text-amber-600 text-center py-1 shrink-0">
-            Tap an on-court player to sub in
+          <div className="text-[11px] font-bold text-foreground text-center py-1 shrink-0">
+            Who comes off?
           </div>
         )}
       </div>
