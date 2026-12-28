@@ -118,3 +118,45 @@ test("a point added at halftime counts in the first half and leaves Q3 ready to 
   assert.deepEqual([after.currentPeriod, after.clockSeconds, after.possessionTeamId], [3, 600, null]);
   assert.deepEqual(store.statEvents.forGame(game.id).sort(app.byOrder).map((e: any) => e.eventType), ["2ptm", "ftm", "period_end"]);
 });
+
+test("the shot a block stopped goes in just before the block", async () => {
+  const app = await newApp();
+  const { store } = app;
+  const game = store.games.create({ status: "active", date: "2026-12-27", captureMode: "complex", periodCount: 4, periodDurationMins: 10, currentPeriod: 1, clockSeconds: 300 });
+  const home = store.teams.create({ gameId: game.id, isHome: true, name: "Blanco", abbreviation: "BLA" });
+  const away = store.teams.create({ gameId: game.id, isHome: false, name: "Noir", abbreviation: "NOI" });
+  const post = (body: object) => app.handleLocalRequest("POST", `/api/games/${game.id}/stats`, { playerId: null, period: 1, value: 0, ...body });
+  await post({ teamId: away.id, clockSeconds: 300, eventType: "2ptm", value: 2 });
+  const blk = await post({ teamId: away.id, clockSeconds: 290, eventType: "blk" });
+  // The clock ran on before the shooter was tapped.
+  const shot = await post({ teamId: home.id, clockSeconds: 286, eventType: "3pta", retro: true, beforeId: blk.body.statEvent.id });
+  assert.equal(shot.status, 201);
+  assert.deepEqual([shot.body.statEvent.period, shot.body.statEvent.clockSeconds], [1, 290]);
+  await post({ teamId: away.id, clockSeconds: 285, eventType: "dreb" });
+  assert.deepEqual(store.statEvents.forGame(game.id).sort(app.byOrder).map((e: any) => e.eventType), ["2ptm", "3pta", "blk", "dreb"]);
+  const pbp = store.playByPlay.forGame(game.id);
+  assert.ok(pbp.every((r: any) => r.homeScore === 0 && r.awayScore === 2));
+});
+
+test("a miss the shooter was fouled on comes off, and two free throws go in", async () => {
+  const app = await newApp();
+  const { store } = app;
+  const game = store.games.create({ status: "active", date: "2026-12-28", captureMode: "complex", periodCount: 4, periodDurationMins: 10, currentPeriod: 1, clockSeconds: 300 });
+  const home = store.teams.create({ gameId: game.id, isHome: true, name: "Blanco", abbreviation: "BLA" });
+  const away = store.teams.create({ gameId: game.id, isHome: false, name: "Noir", abbreviation: "NOI" });
+  const player = store.players.create({ gameId: game.id, teamId: home.id, firstName: "A", lastName: "Shooter", jerseyNumber: "4", isStarter: true, isActive: true });
+  const post = (body: object) => app.handleLocalRequest("POST", `/api/games/${game.id}/stats`, { period: 1, clockSeconds: 300, value: 0, ...body });
+  const shooter = { teamId: home.id, playerId: player.id };
+  const miss = await post({ ...shooter, eventType: "2pta" });
+  // Labelled first, which gives the miss a new id: that is the one to take off.
+  const labelled = await app.handleLocalRequest("PATCH", `/api/stats/${miss.body.statEvent.id}`, { qualifiers: ["layup"] });
+  assert.equal((await app.handleLocalRequest("DELETE", `/api/stats/${labelled.body.id}`, undefined)).status, 204);
+  await post({ ...shooter, eventType: "fd" });
+  await post({ teamId: away.id, playerId: null, eventType: "pf", qualifiers: ["shooting"] });
+  for (const i of [1, 2]) await post({ ...shooter, eventType: "ftm", value: 1, ftSequenceIndex: i, ftSequenceTotal: 2 });
+  const box = (await app.handleLocalRequest("GET", `/api/games/${game.id}/box-score`, undefined)).body;
+  assert.deepEqual(store.statEvents.forGame(game.id).sort(app.byOrder).map((e: any) => e.eventType), ["fd", "pf", "ftm", "ftm"]);
+  assert.equal(box.home.totalPoints, 2);
+  const line = box.home.players[0];
+  assert.deepEqual([line.fgAttempted, line.ftMade, line.ftAttempted], [0, 2, 2], "no shot attempt is charged");
+});

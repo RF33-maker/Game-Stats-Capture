@@ -48,7 +48,7 @@ import {
 } from "@/lib/shot-geometry";
 import { teamTextColor, appSurface } from "@/lib/team-colors";
 import {
-  SHOT_TAGS_2PT, SHOT_TAGS_2PT_COMMON, SHOT_TAGS_3PT, TURNOVER_TYPES, arrowTeam, gameRules, inGameOrder, periodLabel as gamePeriodLabel, playerFouls, teamFouls, timeoutsLeft,
+  SHOT_TAGS_2PT, SHOT_TAGS_2PT_COMMON, SHOT_TAGS_3PT, TURNOVER_TYPES, arrowTeam, canBeStolen, gameRules, inGameOrder, periodLabel as gamePeriodLabel, playerFouls, teamFouls, timeoutsLeft,
   type GameEvent, type PlayerFouls,
 } from "@/lib/game-state";
 
@@ -87,6 +87,8 @@ type PendingShot = {
   label: string;
   metres: number | null;
   made: boolean | null;
+  // Fouled on the shot and it didn't go in: free throws, and no attempt counted.
+  fouled?: boolean;
   // Optional detail: "layup", "dunk", "floater", "fastbreak"...
   tags?: string[];
 };
@@ -94,17 +96,26 @@ type PendingShot = {
 // What usually comes next. `teamId` is always the team whose player the
 // scorer is being asked to tap. A prompt never blocks — any other action
 // simply dismisses it.
+type Missed = { id: number; value: 2 | 3 };
 type FollowUp =
   // Assist after a make (the shooter's team); rebound after a miss (teamId = the shooting team).
   | { kind: 'assist' | 'rebound'; teamId: number; shooterId: number | null; blocked?: boolean; andOneTaken?: boolean;
       // The shot whose type is still to be said. Tapping a player answers the assist / rebound and skips it.
-      askType?: { shotId: number; tags: string[] } }
+      askType?: { shotId: number; tags: string[] };
+      // The miss this rebound follows, in case the shooter turns out to have been fouled on it.
+      missed?: Missed }
   // Who blocked it (the defending team), then back to the rebound.
-  | { kind: 'block'; teamId: number; shotTeamId: number; shooterId: number | null }
+  | { kind: 'block'; teamId: number; shotTeamId: number; shooterId: number | null; missed?: Missed }
+  // A block with no missed shot recorded first: whose shot it was (teamId = the
+  // shooting team). `miss` is a miss just recorded that it may already be.
+  | { kind: 'blockedShot'; teamId: number; blockId: number; value: 2 | 3; miss: { shooterId: number | null; rebounded: boolean } | null }
   // After a turnover: who stole it. After a steal: who lost it.
   | { kind: 'steal' | 'turnover'; teamId: number }
   // After a foul: who was fouled, and how many free throws they get.
   | { kind: 'fouled'; teamId: number; fts: number; recordFd: boolean; noRebound: boolean }
+  // A non-shooting foul by a team in the penalty: is it 2 free throws? teamId =
+  // the fouled team; playerId once known; recordFd = their "drew foul" isn't in yet.
+  | { kind: 'penalty'; teamId: number; playerId: number | null; recordFd: boolean }
   // After the first player of a double foul: who the other one was (teamId = the team to tap).
   | { kind: 'double'; teamId: number; firstPlayerId: number }
   // After "foul drawn": who committed it (teamId = the fouling team). The free
@@ -458,9 +469,20 @@ export default function GameCapture() {
       if (opts?.next !== undefined) setFollowUp(opts.next);
       else if (!loadSettings().followUpPrompts || eventTeamId == null) setFollowUp(null);
       else if (eventType === '2ptm' || eventType === '3ptm') setFollowUp({ kind: 'assist', teamId: eventTeamId, shooterId: eventPlayerId, askType });
-      else if (eventType === '2pta' || eventType === '3pta') setFollowUp({ kind: 'rebound', teamId: eventTeamId, shooterId: eventPlayerId, askType });
-      else if (eventType === 'tov' && eventPlayerId != null) setFollowUp({ kind: 'steal', teamId: otherTeamId(eventTeamId) });
+      else if (eventType === '2pta' || eventType === '3pta') setFollowUp({ kind: 'rebound', teamId: eventTeamId, shooterId: eventPlayerId, askType,
+        missed: { id: recorded.statEvent.id, value: fgShotValue(eventType)! } });
+      else if (eventType === 'tov' && eventPlayerId != null && canBeStolen(ftData?.qualifiers)) setFollowUp({ kind: 'steal', teamId: otherTeamId(eventTeamId) });
       else if (eventType === 'stl') setFollowUp({ kind: 'turnover', teamId: otherTeamId(eventTeamId) });
+      else if (eventType === 'blk') {
+        const shotTeamId = otherTeamId(eventTeamId);
+        const recent = evAsc.slice(-4);
+        const i = recent.findLastIndex(e => (e.eventType === '2pta' || e.eventType === '3pta') && e.teamId === shotTeamId
+          && e.period === game.currentPeriod && e.clockSeconds - nowClock() <= 5);
+        const since = i < 0 ? [] : recent.slice(i + 1);
+        setFollowUp({ kind: 'blockedShot', teamId: shotTeamId, blockId: recorded.statEvent.id, value: 2,
+          miss: i < 0 || since.some(e => e.eventType === 'blk') ? null
+            : { shooterId: recent[i].playerId ?? null, rebounded: since.some(e => e.eventType === 'oreb' || e.eventType === 'dreb') } });
+      }
       else setFollowUp(null);
 
       if (eventType === 'timeout') {
@@ -521,10 +543,23 @@ export default function GameCapture() {
     } else if (f.choice === 'shooting2' || f.choice === 'shooting3' || f.choice === 'and1') {
       await handleStat('pf' as StatEventType, 0, { ...who, qualifiers: ['shooting'] }, { next: null });
     } else {
-      await handleStat('pf' as StatEventType, 0, who, { next: null });
+      // Counted before this foul goes in: at the limit already means this one is 2 shots.
+      const ask = f.choice === 'personal' && inPenalty(f.teamId);
+      await handleStat('pf' as StatEventType, 0, who, { next: ask ? { kind: 'penalty', teamId: f.victimTeamId, playerId: f.victimPlayerId, recordFd: false } : null });
     }
     if (f.fts > 0) setFtSeq({ teamId: f.victimTeamId, playerId: f.victimPlayerId, total: f.fts, index: 1, noRebound: false, then: f.then });
     else if (f.then) setFollowUp(f.then);
+  };
+
+  // "In the penalty: 2 free throws?" answered.
+  const answerPenalty = async (f: Extract<FollowUp, { kind: 'penalty' }>, yes: boolean) => {
+    if (f.playerId == null) {
+      setFollowUp({ kind: 'fouled', teamId: f.teamId, fts: yes ? 2 : 0, recordFd: true, noRebound: false });
+      return;
+    }
+    if (f.recordFd) await handleStat('fd' as StatEventType, 0, { teamId: f.teamId, playerId: f.playerId }, { next: null });
+    else setFollowUp(null);
+    if (yes) setFtSeq({ teamId: f.teamId, playerId: f.playerId, total: 2, index: 1, noRebound: false });
   };
 
   const recordFoul = async (choice: FoulChoice) => {
@@ -538,7 +573,7 @@ export default function GameCapture() {
     switch (choice) {
       case 'personal':
         // Non-shooting: the ball goes out (sideline or endline inbound). No shots.
-        await handleStat('pf' as StatEventType, 0, who, { next: fouled(0, true, false) });
+        await handleStat('pf' as StatEventType, 0, who, { next: inPenalty(f.teamId) ? { kind: 'penalty', teamId: victim, playerId: null, recordFd: true } : fouled(0, true, false) });
         break;
       case 'penalty':
         // Non-shooting, but the team is in the penalty: two shots.
@@ -684,6 +719,33 @@ export default function GameCapture() {
     }, who.playerId == null ? { next: made || !loadSettings().followUpPrompts ? null : { kind: 'rebound', teamId: who.teamId, shooterId: null } } : undefined);
   };
 
+  // Fouled in the act of shooting and it didn't go in: 2 free throws (3 for a
+  // three), and FIBA doesn't count the attempt. Next: who fouled, then the shots.
+  const recordFouledShot = (value: 2 | 3, teamId: number, playerId: number) => {
+    setIsRunning(false); // a whistle stops the clock
+    setPendingShot(null);
+    void handleStat('fd' as StatEventType, 0, { teamId, playerId },
+      { next: { kind: 'fouler', teamId: otherTeamId(teamId), choice: value === 3 ? 'shooting3' : 'shooting2', victimTeamId: teamId, victimPlayerId: playerId, fts: value } });
+  };
+  // The same, when it was already down as a miss: take the miss off first.
+  const missWasFouled = async (missed: Missed, teamId: number, playerId: number) => {
+    if (deleteStat.isPending || updateStat.isPending) return;
+    setIsRunning(false);
+    try {
+      await deleteStat.mutateAsync({ statEventId: missed.id });
+    } catch {
+      toast.error("Couldn't take the miss off");
+      return;
+    }
+    recordFouledShot(missed.value, teamId, playerId);
+  };
+
+  // The shot a block stopped: a miss, filed just before the block, then the rebound.
+  const recordBlockedShot = (f: Extract<FollowUp, { kind: 'blockedShot' }>, playerId: number | null) => {
+    void handleStat(`${f.value}pta` as StatEventType, 0, { teamId: f.teamId, playerId, retro: true, beforeId: f.blockId },
+      { next: { kind: 'rebound', teamId: f.teamId, shooterId: playerId, blocked: true } });
+  };
+
   // A rebound nobody secured (out of bounds, a foul on the rebound, the ball
   // wedged...) goes to a team. Offensive if that team took the shot — or,
   // with no prompt showing, if it's the team still in possession.
@@ -706,7 +768,9 @@ export default function GameCapture() {
   const tagShot = async (shotId: number, qualifiers: string[]) => {
     if (updateStat.isPending) return;
     try {
-      await updateStat.mutateAsync({ statEventId: shotId, data: { qualifiers } as never });
+      const updated = await updateStat.mutateAsync({ statEventId: shotId, data: { qualifiers } as never });
+      // A corrected play gets a new id: keep pointing at the same miss.
+      setFollowUp(f => f?.kind === 'rebound' && f.missed?.id === shotId ? { ...f, missed: { ...f.missed, id: updated.id } } : f);
       invalidateData();
     } catch {
       toast.error("Couldn't change the shot type");
@@ -788,8 +852,16 @@ export default function GameCapture() {
     setPendingShot({ tap: null, teamId: null, value, zone: null, label: 'No location', metres: null, made: null });
   };
 
-  const handleShotResult = (made: boolean) => {
+  // A tap on the full court is a 2 or a 3 depending on which way the shooter attacks.
+  const shotValueFor = (shot: PendingShot, teamId: number): 2 | 3 =>
+    shot.tap?.kind === 'full' ? readFullTap(shot.tap.stored, teamId).value : shot.value;
+  const handleShotResult = (made: boolean, fouled = false) => {
     if (!pendingShot) return;
+    if (fouled) {
+      if (selectedPlayerId != null && selectedTeamId != null) recordFouledShot(shotValueFor(pendingShot, selectedTeamId), selectedTeamId, selectedPlayerId);
+      else { setIsRunning(false); setPendingShot({ ...pendingShot, made: false, fouled: true }); }
+      return;
+    }
     if (selectedPlayerId != null && selectedTeamId != null) {
       recordShot(pendingShot, made, { teamId: selectedTeamId, playerId: selectedPlayerId });
     } else {
@@ -807,7 +879,8 @@ export default function GameCapture() {
         toast.error(`That's ${owner.abbreviation}'s basket — tap a ${owner.abbreviation} player, or swap ends if they're the wrong way round.`);
         return;
       }
-      recordShot(pendingShot, pendingShot.made, { teamId, playerId });
+      if (pendingShot.fouled) recordFouledShot(shotValueFor(pendingShot, teamId), teamId, playerId);
+      else recordShot(pendingShot, pendingShot.made, { teamId, playerId });
       return;
     }
     if (pendingShot?.tap?.kind === 'full' && pendingShot.teamId !== teamId) {
@@ -831,6 +904,7 @@ export default function GameCapture() {
           { next: { kind: 'rebound', teamId: f.shotTeamId, shooterId: f.shooterId, blocked: true } });
         return;
       }
+      if (f.kind === 'blockedShot' && teamId === f.teamId) { recordBlockedShot(f, playerId); return; }
       if (f.kind === 'steal' && teamId === f.teamId) {
         void handleStat('stl' as StatEventType, 0, { teamId, playerId }, { next: null });
         return;
@@ -844,6 +918,9 @@ export default function GameCapture() {
         void recordFouler(f, playerId);
         return;
       }
+      // The fouled player tapped before the question is answered: remember them, keep asking.
+      // Once their "drew foul" is recorded they can't change here.
+      if (f.kind === 'penalty' && teamId === f.teamId) { if (f.recordFd) setFollowUp({ ...f, playerId }); return; }
       if (f.kind === 'double' && teamId === f.teamId) {
         void handleStat('pf' as StatEventType, 0, { teamId, playerId, qualifiers: ['double'] }, { next: null });
         return;
@@ -1362,6 +1439,14 @@ export default function GameCapture() {
   } else if (followUp) {
     const f = followUp;
     const who = abbr(f.teamId);
+    const fouledBtn = f.kind === 'rebound' && f.missed && f.shooterId != null && !f.blocked && (
+      <Button variant="outline" size="sm" className="px-3 font-bold border-purple-400/70 text-purple-200 hover:bg-purple-500/20" data-testid="follow-up-fouled"
+        disabled={deleteStat.isPending || updateStat.isPending}
+        title={`The shooter was fouled: ${f.missed.value} free throws, and the miss doesn't count`}
+        onClick={() => void missWasFouled(f.missed!, f.teamId, f.shooterId!)}>
+        Fouled on the shot
+      </Button>
+    );
     if ((f.kind === 'assist' || f.kind === 'rebound') && f.askType) {
       const ask = f.askType;
       const answer = (tag: string | null) => {
@@ -1376,6 +1461,7 @@ export default function GameCapture() {
         f.kind === 'assist' ? <>Or {tapTeam(f.teamId, 'player who assisted', true)}.</> : <>Or tap the player who got the rebound.</>,
         <div className="flex flex-col items-end gap-1.5">
           <div className="flex flex-wrap justify-end gap-1.5">
+            {fouledBtn}
             {typeBtn(['jump', 'Jump shot'], true)}
             {SHOT_TAGS_2PT.slice(0, SHOT_TAGS_2PT_COMMON).map(t => typeBtn(t, true))}
           </div>
@@ -1395,9 +1481,10 @@ export default function GameCapture() {
         {skip('No assist')}
       </>);
     else if (f.kind === 'rebound') followUpBar = bar('sky', 'follow-up', f.kind, 'Who got the rebound?', <>Tap the player who got it, or choose a team rebound.</>, <>
+        {fouledBtn}
         {!f.blocked && (
           <Button variant="outline" size="sm" className="px-3" data-testid="follow-up-blocked" title="The shot was blocked — say who by"
-            onClick={() => setFollowUp({ kind: 'block', teamId: otherTeamId(f.teamId), shotTeamId: f.teamId, shooterId: f.shooterId })}>
+            onClick={() => setFollowUp({ kind: 'block', teamId: otherTeamId(f.teamId), shotTeamId: f.teamId, shooterId: f.shooterId, missed: f.missed })}>
             Blocked
           </Button>
         )}
@@ -1410,7 +1497,23 @@ export default function GameCapture() {
         {skip('None')}
       </>);
     else if (f.kind === 'block') followUpBar = bar('sky', 'follow-up', f.kind, 'Who blocked it?', <>{tapTeam(f.teamId)}</>,
-      <Button variant="ghost" size="sm" className="px-3" onClick={() => setFollowUp({ kind: 'rebound', teamId: f.shotTeamId, shooterId: f.shooterId, blocked: true })}>Back</Button>);
+      <Button variant="ghost" size="sm" className="px-3" onClick={() => setFollowUp({ kind: 'rebound', teamId: f.shotTeamId, shooterId: f.shooterId, blocked: true, missed: f.missed })}>Back</Button>);
+    else if (f.kind === 'blockedShot') followUpBar = bar('sky', 'follow-up', f.kind, 'Who got blocked?', <>{tapTeam(f.teamId, 'player who shot it')}. It counts as a missed {f.value}.</>, <>
+        {f.miss && (
+          <Button variant="outline" size="sm" className="px-3" data-testid="blocked-already-in" title="The missed shot is already recorded"
+            onClick={() => setFollowUp(f.miss!.rebounded ? null : { kind: 'rebound', teamId: f.teamId, shooterId: f.miss!.shooterId, blocked: true })}>
+            {f.miss.shooterId != null ? `${playerName(f.miss.shooterId)}'s miss` : 'The last miss'}, already in
+          </Button>
+        )}
+        {([2, 3] as const).map(v => (
+          <Button key={v} variant="outline" size="sm" aria-pressed={f.value === v} data-testid={`blocked-${v}`}
+            className={`px-3 font-bold ${f.value === v ? 'border-primary bg-primary/20 text-foreground' : ''}`}
+            onClick={() => setFollowUp({ ...f, value: v })}>{v}PT</Button>
+        ))}
+        <Button variant="outline" size="sm" className="px-3" data-testid="blocked-team" title="Give the miss to the team and pick the player later in Plays"
+          onClick={() => recordBlockedShot(f, null)}>Not sure who</Button>
+        {skip('Skip')}
+      </>);
     else if (f.kind === 'steal') followUpBar = bar('sky', 'follow-up', f.kind, 'Who stole it?', <>{tapTeam(f.teamId, 'player who took it')}</>, skip('No steal'));
     else if (f.kind === 'turnover') followUpBar = bar('sky', 'follow-up', f.kind, 'Whose turnover?', <>{tapTeam(f.teamId, 'player who lost it')}</>, <>
         <Button variant="outline" size="sm" className="px-3" onClick={() => { if (detail) { setFollowUp(null); setTovDialog({ teamId: f.teamId, playerId: null, afterSteal: true }); } else void handleStat('tov' as StatEventType, 0, { teamId: f.teamId, playerId: null }, { next: null }); }}>{who} team</Button>
@@ -1432,6 +1535,14 @@ export default function GameCapture() {
           {f.fts > 0 ? 'Just the shots' : 'Skip'}
         </Button>
       </>, `${f.choice === 'and1' ? 'And one' : 'Foul'} · step 2 of ${f.fts > 0 ? 3 : 2}`);
+    else if (f.kind === 'penalty') followUpBar = bar('amber', 'follow-up', f.kind, `${abbr(otherTeamId(f.teamId))} in the penalty: 2 free throws?`,
+      <>That's team foul {teamFoulCount(otherTeamId(f.teamId))}.{' '}
+        {f.playerId != null ? <>{playerName(f.playerId)} was fouled.</> : <>Next: which {who} player was fouled.</>}</>, <>
+        <Button size="sm" className="px-4 font-bold bg-green-600 hover:bg-green-700 text-white" disabled={recordStat.isPending} data-testid="penalty-yes"
+          onClick={() => void answerPenalty(f, true)}>YES, 2 SHOTS</Button>
+        <Button variant="outline" size="sm" className="px-4 font-bold" disabled={recordStat.isPending} data-testid="penalty-no"
+          onClick={() => void answerPenalty(f, false)}>No, inbound</Button>
+      </>);
     else if (f.kind === 'double') followUpBar = bar('sky', 'follow-up', f.kind,
       'Who else was involved?',
       <>{tapTeam(f.teamId)} in the double foul. Both players get a personal foul. No free throws.</>,
@@ -1445,9 +1556,9 @@ export default function GameCapture() {
   // A shot's result is in and it only needs its shooter.
   const shooterBanner = pendingShot && pendingShot.made != null && !isLite
     ? bar('amber', 'shot-banner', 'shooter',
-        `${pendingShot.value}PT ${pendingShot.made ? 'made' : 'missed'} — who took the shot?`,
-        <>{pendingShot.teamId != null ? tapTeam(pendingShot.teamId, 'shooter') : <>Tap the shooter</>}. Not sure? Give it to the team and pick the player later in Plays.</>, <>
-          {(pendingShot.teamId != null ? [pendingShot.teamId] : [awayTeam.id, homeTeam.id]).map(id => (
+        pendingShot.fouled ? 'Fouled on the shot — who was shooting?' : `${pendingShot.value}PT ${pendingShot.made ? 'made' : 'missed'} — who took the shot?`,
+        pendingShot.fouled ? <>{pendingShot.teamId != null ? tapTeam(pendingShot.teamId, 'shooter') : <>Tap the shooter</>}. They get {pendingShot.value} free throws and the shot doesn't count as a miss.</> : <>{pendingShot.teamId != null ? tapTeam(pendingShot.teamId, 'shooter') : <>Tap the shooter</>}. Not sure? Give it to the team and pick the player later in Plays.</>, <>
+          {!pendingShot.fouled && (pendingShot.teamId != null ? [pendingShot.teamId] : [awayTeam.id, homeTeam.id]).map(id => (
             <Button key={id} variant="outline" size="sm" className="px-3 font-bold" data-testid={`shot-team-${id === homeTeam.id ? 'home' : 'away'}`}
               onClick={() => recordShot(pendingShot, pendingShot.made!, { teamId: id, playerId: null })}>
               {id === homeTeam.id ? homeTeam.abbreviation : awayTeam.abbreviation} team
@@ -1472,7 +1583,7 @@ export default function GameCapture() {
   const awaiting = (teamId: number) => {
     if (onePoint && !pendingShot) return true;
     if (pendingShot) return !isLite && pendingShot.made != null && (pendingShot.teamId == null || pendingShot.teamId === teamId);
-    if (ftSeq || !followUp) return false;
+    if (ftSeq || !followUp || (followUp.kind === 'penalty' && followUp.playerId != null)) return false;
     return followUp.kind === 'rebound' || followUp.teamId === teamId;
   };
   const awaitingAny = awaiting(homeTeam.id) || awaiting(awayTeam.id);
@@ -1682,7 +1793,7 @@ export default function GameCapture() {
 
               {/* Shot type: most common first and biggest; no pick = jump shot. One
                   type per shot; fast break (above) sits on top of any. */}
-              {pendingShot ? shotTypeButtons(pendingShot.value, pendingShot.tags ?? [], tags => setPendingShot({ ...pendingShot, tags }))
+              {pendingShot ? !pendingShot.fouled && shotTypeButtons(pendingShot.value, pendingShot.tags ?? [], tags => setPendingShot({ ...pendingShot, tags }))
                 : lastShot && !askingType && shotTypeButtons(lastShot.value, lastShot.tags, tags => void tagShot(lastShot.id, tags), updateStat.isPending)}
 
               {fullCourt ? (
@@ -1708,7 +1819,7 @@ export default function GameCapture() {
               <div className="mt-2 shrink-0 h-14">
                 {pendingShot ? (
                   pendingShot.made == null ? (
-                    <div className="grid grid-cols-[1fr_1fr_auto] gap-2 h-full">
+                    <div className="grid grid-cols-[1fr_1fr_1fr_auto] gap-2 h-full">
                       <button type="button" onClick={() => handleShotResult(true)} data-testid="shot-made"
                         className="rounded-[10px] bg-green-600 hover:bg-green-700 text-white sa-display font-bold text-2xl shadow-md active:scale-95 transition-all">
                         MADE
@@ -1716,6 +1827,12 @@ export default function GameCapture() {
                       <button type="button" onClick={() => handleShotResult(false)} data-testid="shot-missed"
                         className="rounded-[10px] bg-red-600 hover:bg-red-700 text-white sa-display font-bold text-2xl shadow-md active:scale-95 transition-all">
                         MISSED
+                      </button>
+                      <button type="button" onClick={() => handleShotResult(false, true)} data-testid="shot-fouled"
+                        title="Fouled on the shot and it didn't go in: free throws, and the attempt doesn't count"
+                        className="rounded-[10px] bg-purple-600 hover:bg-purple-700 text-white sa-display font-bold text-2xl leading-none shadow-md active:scale-95 transition-all">
+                        FOULED
+                        <span className="block mt-0.5 font-sans text-[11px] font-semibold leading-none">no basket, free throws</span>
                       </button>
                       <Button variant="outline" className="h-full px-3" onClick={() => setPendingShot(null)} title="Cancel this shot">
                         <X className="w-4 h-4" />
@@ -2525,14 +2642,14 @@ export default function GameCapture() {
                     <DialogTitle className="text-2xl font-black uppercase tracking-tighter">{playerName(foulDialog.playerId)} was fouled</DialogTitle>
                     <DialogDescription className="text-muted-foreground">
                       Shooting or non-shooting? {foulerTeam.abbreviation} team fouls this period: {teamFoulCount(foulerTeam.id)}
-                      {foulerPenalty && <span className="text-red-400 font-semibold"> — in the penalty: pick PENALTY · 2 for the shots</span>}
+                      {foulerPenalty && <span className="text-red-400 font-semibold"> — in the penalty: a non-shooting foul is 2 shots</span>}
                     </DialogDescription>
                   </DialogHeader>
                   <div className="space-y-3 mt-2">
                     <div>
                       {group('Non-shooting foul', 'team foul')}
                       <div className="grid grid-cols-2 gap-2">
-                        {option('personal', 'INBOUND', 'Off the ball or on the ball handler — no shots, sideline or endline inbound')}
+                        {option('personal', 'INBOUND', foulerPenalty ? 'Off the ball or on the ball handler — asks about the 2 shots' : 'Off the ball or on the ball handler — no shots, sideline or endline inbound')}
                         {option('penalty', 'PENALTY · 2', foulerPenalty ? 'They are in the penalty — 2 shots' : 'Only if they are in the penalty — 2 shots',
                           foulerPenalty ? 'bg-red-700 hover:bg-red-800 ring-2 ring-red-300' : 'bg-slate-600 hover:bg-slate-700')}
                         {option('offensive', 'CHARGE', 'Offensive foul on the other team. Also their turnover. No shots', 'bg-slate-600 hover:bg-slate-700')}
@@ -2560,7 +2677,7 @@ export default function GameCapture() {
                   </DialogTitle>
                   <DialogDescription className="text-muted-foreground">
                     {foulDialog.playerId != null
-                      ? <>{team.abbreviation} team fouls this period: {teamFoulCount(team.id)}{penalty && <span className="text-red-400 font-semibold"> — in the penalty: pick PENALTY · 2 for the shots</span>}</>
+                      ? <>{team.abbreviation} team fouls this period: {teamFoulCount(team.id)}{penalty && <span className="text-red-400 font-semibold"> — in the penalty: a non-shooting foul is 2 shots</span>}</>
                       : 'Charged to the bench, not to a player. The other team shoots one free throw.'}
                   </DialogDescription>
                 </DialogHeader>
@@ -2569,7 +2686,7 @@ export default function GameCapture() {
                     <div>
                       {group('Non-shooting foul', 'team foul')}
                       <div className="grid grid-cols-2 gap-2">
-                        {option('personal', 'INBOUND', 'Off the ball or on the ball handler — no shots, sideline or endline inbound')}
+                        {option('personal', 'INBOUND', penalty ? 'Off the ball or on the ball handler — asks about the 2 shots' : 'Off the ball or on the ball handler — no shots, sideline or endline inbound')}
                         {option('penalty', 'PENALTY · 2', penalty ? 'In the penalty — 2 shots' : 'Only if in the penalty — 2 shots',
                           penalty ? 'bg-red-700 hover:bg-red-800 ring-2 ring-red-300' : 'bg-slate-600 hover:bg-slate-700')}
                         {option('offensive', 'OFFENSIVE', 'Also a turnover. No shots')}
@@ -2615,7 +2732,7 @@ export default function GameCapture() {
             <DialogDescription className="text-muted-foreground">What happened?</DialogDescription>
           </DialogHeader>
           <div className="grid grid-cols-3 gap-2 mt-2">
-            {TURNOVER_TYPES.filter(([key]) => key !== 'offensive_foul').map(([key, label]) => (
+            {TURNOVER_TYPES.filter(([key]) => key !== 'offensive_foul' && (!tovDialog?.afterSteal || canBeStolen([key]))).map(([key, label]) => (
               <Button key={key} variant="outline" className="h-12 bg-card border-[hsl(var(--border-strong))] text-foreground hover:bg-accent font-semibold"
                 data-testid={`tov-${key}`}
                 onClick={() => { const d = tovDialog!; setTovDialog(null); recordTurnover(d.teamId, d.playerId, key, d.afterSteal); }}>

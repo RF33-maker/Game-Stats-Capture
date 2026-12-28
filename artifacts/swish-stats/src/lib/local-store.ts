@@ -338,6 +338,15 @@ export function orderKeyForTime(gameId: number, period: number, clockSeconds: nu
   return anchor.orderKey; // no room: ties with the anchor and sorts after it by game time
 }
 
+/** The orderKey that puts a play straight before another one (the shot a block stopped). */
+export function orderKeyBefore(target: LSStatEvent): number {
+  const events = store.statEvents.forGame(target.gameId).sort(byOrder);
+  const prev = events[events.findIndex(e => e.id === target.id) - 1];
+  if (!prev) return target.orderKey - 1;
+  // With a gap of 1 this ties with the play before, and sorts after it by game time.
+  return Math.floor((prev.orderKey + target.orderKey) / 2);
+}
+
 /** Who is on the court for a team at a point in the game: the starters, then every sub before that point. */
 export function onCourtAtTime(gameId: number, teamId: number, period: number, clockSeconds: number, excludeIds: number[] = []): Set<number> {
   const onCourt = new Set(store.players.forGame(gameId).filter(p => p.teamId === teamId && p.isStarter).map(p => p.id));
