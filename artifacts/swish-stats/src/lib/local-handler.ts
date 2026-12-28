@@ -1,4 +1,4 @@
-import { store, byOrder, orderKeyForTime, onCourtAtTime, type LSGame, type LSStatEvent, type LeagueRole, leagueRules } from "./local-store";
+import { store, byOrder, orderKeyForTime, orderKeyBefore, onCourtAtTime, type LSGame, type LSStatEvent, type LeagueRole, leagueRules } from "./local-store";
 import { computePossessionEffect, applyScoreDelta, describeEvent } from "./local-possession";
 
 import { gameRules, inGameOrder, playingTime } from "./game-state";
@@ -723,6 +723,8 @@ export async function handleLocalRequest(
       qualifiers?: string[] | null;
       /** A missed play added after the fact: placed by its game time, and the live clock, period and possession are left alone. */
       retro?: boolean;
+      /** With retro: goes straight before this play, at its game time (the shot a block stopped). */
+      beforeId?: number;
     };
 
     // Substitutions are an indivisible pair validated against the live
@@ -761,8 +763,10 @@ export async function handleLocalRequest(
 
     const hasXY = typeof data.shotX === "number" && typeof data.shotY === "number";
     const retro = data.retro === true;
+    const before = retro && data.beforeId != null ? store.statEvents.forGame(gameId).find(e => e.id === data.beforeId) : undefined;
+    if (before) { data.period = before.period; data.clockSeconds = before.clockSeconds; }
     const statEvent = store.statEvents.create({
-      ...(retro ? { orderKey: orderKeyForTime(gameId, data.period, data.clockSeconds) } : {}),
+      ...(retro ? { orderKey: before ? orderKeyBefore(before) : orderKeyForTime(gameId, data.period, data.clockSeconds) } : {}),
       gameId,
       teamId: data.teamId ?? null,
       playerId: data.playerId ?? null,

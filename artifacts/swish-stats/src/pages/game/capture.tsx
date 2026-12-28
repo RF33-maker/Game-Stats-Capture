@@ -101,6 +101,9 @@ type FollowUp =
       askType?: { shotId: number; tags: string[] } }
   // Who blocked it (the defending team), then back to the rebound.
   | { kind: 'block'; teamId: number; shotTeamId: number; shooterId: number | null }
+  // A block with no missed shot recorded first: whose shot it was (teamId = the
+  // shooting team). `miss` is a miss just recorded that it may already be.
+  | { kind: 'blockedShot'; teamId: number; blockId: number; value: 2 | 3; miss: { shooterId: number | null; rebounded: boolean } | null }
   // After a turnover: who stole it. After a steal: who lost it.
   | { kind: 'steal' | 'turnover'; teamId: number }
   // After a foul: who was fouled, and how many free throws they get.
@@ -461,6 +464,16 @@ export default function GameCapture() {
       else if (eventType === '2pta' || eventType === '3pta') setFollowUp({ kind: 'rebound', teamId: eventTeamId, shooterId: eventPlayerId, askType });
       else if (eventType === 'tov' && eventPlayerId != null) setFollowUp({ kind: 'steal', teamId: otherTeamId(eventTeamId) });
       else if (eventType === 'stl') setFollowUp({ kind: 'turnover', teamId: otherTeamId(eventTeamId) });
+      else if (eventType === 'blk') {
+        const shotTeamId = otherTeamId(eventTeamId);
+        const recent = evAsc.slice(-4);
+        const i = recent.findLastIndex(e => (e.eventType === '2pta' || e.eventType === '3pta') && e.teamId === shotTeamId
+          && e.period === game.currentPeriod && e.clockSeconds - nowClock() <= 5);
+        const since = i < 0 ? [] : recent.slice(i + 1);
+        setFollowUp({ kind: 'blockedShot', teamId: shotTeamId, blockId: recorded.statEvent.id, value: 2,
+          miss: i < 0 || since.some(e => e.eventType === 'blk') ? null
+            : { shooterId: recent[i].playerId ?? null, rebounded: since.some(e => e.eventType === 'oreb' || e.eventType === 'dreb') } });
+      }
       else setFollowUp(null);
 
       if (eventType === 'timeout') {
@@ -684,6 +697,12 @@ export default function GameCapture() {
     }, who.playerId == null ? { next: made || !loadSettings().followUpPrompts ? null : { kind: 'rebound', teamId: who.teamId, shooterId: null } } : undefined);
   };
 
+  // The shot a block stopped: a miss, filed just before the block, then the rebound.
+  const recordBlockedShot = (f: Extract<FollowUp, { kind: 'blockedShot' }>, playerId: number | null) => {
+    void handleStat(`${f.value}pta` as StatEventType, 0, { teamId: f.teamId, playerId, retro: true, beforeId: f.blockId },
+      { next: { kind: 'rebound', teamId: f.teamId, shooterId: playerId, blocked: true } });
+  };
+
   // A rebound nobody secured (out of bounds, a foul on the rebound, the ball
   // wedged...) goes to a team. Offensive if that team took the shot — or,
   // with no prompt showing, if it's the team still in possession.
@@ -831,6 +850,7 @@ export default function GameCapture() {
           { next: { kind: 'rebound', teamId: f.shotTeamId, shooterId: f.shooterId, blocked: true } });
         return;
       }
+      if (f.kind === 'blockedShot' && teamId === f.teamId) { recordBlockedShot(f, playerId); return; }
       if (f.kind === 'steal' && teamId === f.teamId) {
         void handleStat('stl' as StatEventType, 0, { teamId, playerId }, { next: null });
         return;
@@ -1411,6 +1431,22 @@ export default function GameCapture() {
       </>);
     else if (f.kind === 'block') followUpBar = bar('sky', 'follow-up', f.kind, 'Who blocked it?', <>{tapTeam(f.teamId)}</>,
       <Button variant="ghost" size="sm" className="px-3" onClick={() => setFollowUp({ kind: 'rebound', teamId: f.shotTeamId, shooterId: f.shooterId, blocked: true })}>Back</Button>);
+    else if (f.kind === 'blockedShot') followUpBar = bar('sky', 'follow-up', f.kind, 'Who got blocked?', <>{tapTeam(f.teamId, 'player who shot it')}. It counts as a missed {f.value}.</>, <>
+        {f.miss && (
+          <Button variant="outline" size="sm" className="px-3" data-testid="blocked-already-in" title="The missed shot is already recorded"
+            onClick={() => setFollowUp(f.miss!.rebounded ? null : { kind: 'rebound', teamId: f.teamId, shooterId: f.miss!.shooterId, blocked: true })}>
+            {f.miss.shooterId != null ? `${playerName(f.miss.shooterId)}'s miss` : 'The last miss'}, already in
+          </Button>
+        )}
+        {([2, 3] as const).map(v => (
+          <Button key={v} variant="outline" size="sm" aria-pressed={f.value === v} data-testid={`blocked-${v}`}
+            className={`px-3 font-bold ${f.value === v ? 'border-primary bg-primary/20 text-foreground' : ''}`}
+            onClick={() => setFollowUp({ ...f, value: v })}>{v}PT</Button>
+        ))}
+        <Button variant="outline" size="sm" className="px-3" data-testid="blocked-team" title="Give the miss to the team and pick the player later in Plays"
+          onClick={() => recordBlockedShot(f, null)}>Not sure who</Button>
+        {skip('Skip')}
+      </>);
     else if (f.kind === 'steal') followUpBar = bar('sky', 'follow-up', f.kind, 'Who stole it?', <>{tapTeam(f.teamId, 'player who took it')}</>, skip('No steal'));
     else if (f.kind === 'turnover') followUpBar = bar('sky', 'follow-up', f.kind, 'Whose turnover?', <>{tapTeam(f.teamId, 'player who lost it')}</>, <>
         <Button variant="outline" size="sm" className="px-3" onClick={() => { if (detail) { setFollowUp(null); setTovDialog({ teamId: f.teamId, playerId: null, afterSteal: true }); } else void handleStat('tov' as StatEventType, 0, { teamId: f.teamId, playerId: null }, { next: null }); }}>{who} team</Button>
