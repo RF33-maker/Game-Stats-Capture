@@ -113,6 +113,9 @@ type FollowUp =
   | { kind: 'steal' | 'turnover'; teamId: number }
   // After a foul: who was fouled, and how many free throws they get.
   | { kind: 'fouled'; teamId: number; fts: number; recordFd: boolean; noRebound: boolean }
+  // A non-shooting foul by a team in the penalty: is it 2 free throws? teamId =
+  // the fouled team; playerId once known; recordFd = their "drew foul" isn't in yet.
+  | { kind: 'penalty'; teamId: number; playerId: number | null; recordFd: boolean }
   // After the first player of a double foul: who the other one was (teamId = the team to tap).
   | { kind: 'double'; teamId: number; firstPlayerId: number }
   // After "foul drawn": who committed it (teamId = the fouling team). The free
@@ -540,10 +543,23 @@ export default function GameCapture() {
     } else if (f.choice === 'shooting2' || f.choice === 'shooting3' || f.choice === 'and1') {
       await handleStat('pf' as StatEventType, 0, { ...who, qualifiers: ['shooting'] }, { next: null });
     } else {
-      await handleStat('pf' as StatEventType, 0, who, { next: null });
+      // Counted before this foul goes in: at the limit already means this one is 2 shots.
+      const ask = f.choice === 'personal' && inPenalty(f.teamId);
+      await handleStat('pf' as StatEventType, 0, who, { next: ask ? { kind: 'penalty', teamId: f.victimTeamId, playerId: f.victimPlayerId, recordFd: false } : null });
     }
     if (f.fts > 0) setFtSeq({ teamId: f.victimTeamId, playerId: f.victimPlayerId, total: f.fts, index: 1, noRebound: false, then: f.then });
     else if (f.then) setFollowUp(f.then);
+  };
+
+  // "In the penalty: 2 free throws?" answered.
+  const answerPenalty = async (f: Extract<FollowUp, { kind: 'penalty' }>, yes: boolean) => {
+    if (f.playerId == null) {
+      setFollowUp({ kind: 'fouled', teamId: f.teamId, fts: yes ? 2 : 0, recordFd: true, noRebound: false });
+      return;
+    }
+    if (f.recordFd) await handleStat('fd' as StatEventType, 0, { teamId: f.teamId, playerId: f.playerId }, { next: null });
+    else setFollowUp(null);
+    if (yes) setFtSeq({ teamId: f.teamId, playerId: f.playerId, total: 2, index: 1, noRebound: false });
   };
 
   const recordFoul = async (choice: FoulChoice) => {
@@ -557,7 +573,7 @@ export default function GameCapture() {
     switch (choice) {
       case 'personal':
         // Non-shooting: the ball goes out (sideline or endline inbound). No shots.
-        await handleStat('pf' as StatEventType, 0, who, { next: fouled(0, true, false) });
+        await handleStat('pf' as StatEventType, 0, who, { next: inPenalty(f.teamId) ? { kind: 'penalty', teamId: victim, playerId: null, recordFd: true } : fouled(0, true, false) });
         break;
       case 'penalty':
         // Non-shooting, but the team is in the penalty: two shots.
@@ -902,6 +918,9 @@ export default function GameCapture() {
         void recordFouler(f, playerId);
         return;
       }
+      // The fouled player tapped before the question is answered: remember them, keep asking.
+      // Once their "drew foul" is recorded they can't change here.
+      if (f.kind === 'penalty' && teamId === f.teamId) { if (f.recordFd) setFollowUp({ ...f, playerId }); return; }
       if (f.kind === 'double' && teamId === f.teamId) {
         void handleStat('pf' as StatEventType, 0, { teamId, playerId, qualifiers: ['double'] }, { next: null });
         return;
@@ -1516,6 +1535,14 @@ export default function GameCapture() {
           {f.fts > 0 ? 'Just the shots' : 'Skip'}
         </Button>
       </>, `${f.choice === 'and1' ? 'And one' : 'Foul'} · step 2 of ${f.fts > 0 ? 3 : 2}`);
+    else if (f.kind === 'penalty') followUpBar = bar('amber', 'follow-up', f.kind, `${abbr(otherTeamId(f.teamId))} in the penalty: 2 free throws?`,
+      <>That's team foul {teamFoulCount(otherTeamId(f.teamId))}.{' '}
+        {f.playerId != null ? <>{playerName(f.playerId)} was fouled.</> : <>Next: which {who} player was fouled.</>}</>, <>
+        <Button size="sm" className="px-4 font-bold bg-green-600 hover:bg-green-700 text-white" disabled={recordStat.isPending} data-testid="penalty-yes"
+          onClick={() => void answerPenalty(f, true)}>YES, 2 SHOTS</Button>
+        <Button variant="outline" size="sm" className="px-4 font-bold" disabled={recordStat.isPending} data-testid="penalty-no"
+          onClick={() => void answerPenalty(f, false)}>No, inbound</Button>
+      </>);
     else if (f.kind === 'double') followUpBar = bar('sky', 'follow-up', f.kind,
       'Who else was involved?',
       <>{tapTeam(f.teamId)} in the double foul. Both players get a personal foul. No free throws.</>,
@@ -1556,7 +1583,7 @@ export default function GameCapture() {
   const awaiting = (teamId: number) => {
     if (onePoint && !pendingShot) return true;
     if (pendingShot) return !isLite && pendingShot.made != null && (pendingShot.teamId == null || pendingShot.teamId === teamId);
-    if (ftSeq || !followUp) return false;
+    if (ftSeq || !followUp || (followUp.kind === 'penalty' && followUp.playerId != null)) return false;
     return followUp.kind === 'rebound' || followUp.teamId === teamId;
   };
   const awaitingAny = awaiting(homeTeam.id) || awaiting(awayTeam.id);
@@ -2615,14 +2642,14 @@ export default function GameCapture() {
                     <DialogTitle className="text-2xl font-black uppercase tracking-tighter">{playerName(foulDialog.playerId)} was fouled</DialogTitle>
                     <DialogDescription className="text-muted-foreground">
                       Shooting or non-shooting? {foulerTeam.abbreviation} team fouls this period: {teamFoulCount(foulerTeam.id)}
-                      {foulerPenalty && <span className="text-red-400 font-semibold"> — in the penalty: pick PENALTY · 2 for the shots</span>}
+                      {foulerPenalty && <span className="text-red-400 font-semibold"> — in the penalty: a non-shooting foul is 2 shots</span>}
                     </DialogDescription>
                   </DialogHeader>
                   <div className="space-y-3 mt-2">
                     <div>
                       {group('Non-shooting foul', 'team foul')}
                       <div className="grid grid-cols-2 gap-2">
-                        {option('personal', 'INBOUND', 'Off the ball or on the ball handler — no shots, sideline or endline inbound')}
+                        {option('personal', 'INBOUND', foulerPenalty ? 'Off the ball or on the ball handler — asks about the 2 shots' : 'Off the ball or on the ball handler — no shots, sideline or endline inbound')}
                         {option('penalty', 'PENALTY · 2', foulerPenalty ? 'They are in the penalty — 2 shots' : 'Only if they are in the penalty — 2 shots',
                           foulerPenalty ? 'bg-red-700 hover:bg-red-800 ring-2 ring-red-300' : 'bg-slate-600 hover:bg-slate-700')}
                         {option('offensive', 'CHARGE', 'Offensive foul on the other team. Also their turnover. No shots', 'bg-slate-600 hover:bg-slate-700')}
@@ -2650,7 +2677,7 @@ export default function GameCapture() {
                   </DialogTitle>
                   <DialogDescription className="text-muted-foreground">
                     {foulDialog.playerId != null
-                      ? <>{team.abbreviation} team fouls this period: {teamFoulCount(team.id)}{penalty && <span className="text-red-400 font-semibold"> — in the penalty: pick PENALTY · 2 for the shots</span>}</>
+                      ? <>{team.abbreviation} team fouls this period: {teamFoulCount(team.id)}{penalty && <span className="text-red-400 font-semibold"> — in the penalty: a non-shooting foul is 2 shots</span>}</>
                       : 'Charged to the bench, not to a player. The other team shoots one free throw.'}
                   </DialogDescription>
                 </DialogHeader>
@@ -2659,7 +2686,7 @@ export default function GameCapture() {
                     <div>
                       {group('Non-shooting foul', 'team foul')}
                       <div className="grid grid-cols-2 gap-2">
-                        {option('personal', 'INBOUND', 'Off the ball or on the ball handler — no shots, sideline or endline inbound')}
+                        {option('personal', 'INBOUND', penalty ? 'Off the ball or on the ball handler — asks about the 2 shots' : 'Off the ball or on the ball handler — no shots, sideline or endline inbound')}
                         {option('penalty', 'PENALTY · 2', penalty ? 'In the penalty — 2 shots' : 'Only if in the penalty — 2 shots',
                           penalty ? 'bg-red-700 hover:bg-red-800 ring-2 ring-red-300' : 'bg-slate-600 hover:bg-slate-700')}
                         {option('offensive', 'OFFENSIVE', 'Also a turnover. No shots')}
