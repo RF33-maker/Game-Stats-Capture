@@ -193,6 +193,15 @@ export const TURNOVER_TYPES = [
   ["other", "Other"],
 ] as const;
 
+/**
+ * Whether a turnover can have a steal. Violations, out of bounds and offensive
+ * fouls stop play, so nobody took the ball. No type recorded = it might have.
+ */
+export function canBeStolen(qualifiers: readonly string[] | null | undefined): boolean {
+  const type = TURNOVER_TYPES.find(([key]) => qualifiers?.includes(key))?.[0];
+  return type === undefined || type === "bad_pass" || type === "ball_handling" || type === "other";
+}
+
 // LiveStats' shot types, most common first (NBL D1 2026-27 2PT frequency:
 // layup ~36 a game, driving layup 8, tip-in 7, floater 2, dunk 2, then the
 // rarer jumpers). No tag = jump shot. The publisher maps each key to the

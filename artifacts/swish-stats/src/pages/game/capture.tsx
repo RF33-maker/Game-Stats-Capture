@@ -48,7 +48,7 @@ import {
 } from "@/lib/shot-geometry";
 import { teamTextColor, appSurface } from "@/lib/team-colors";
 import {
-  SHOT_TAGS_2PT, SHOT_TAGS_2PT_COMMON, SHOT_TAGS_3PT, TURNOVER_TYPES, arrowTeam, gameRules, inGameOrder, periodLabel as gamePeriodLabel, playerFouls, teamFouls, timeoutsLeft,
+  SHOT_TAGS_2PT, SHOT_TAGS_2PT_COMMON, SHOT_TAGS_3PT, TURNOVER_TYPES, arrowTeam, canBeStolen, gameRules, inGameOrder, periodLabel as gamePeriodLabel, playerFouls, teamFouls, timeoutsLeft,
   type GameEvent, type PlayerFouls,
 } from "@/lib/game-state";
 
@@ -462,7 +462,7 @@ export default function GameCapture() {
       else if (!loadSettings().followUpPrompts || eventTeamId == null) setFollowUp(null);
       else if (eventType === '2ptm' || eventType === '3ptm') setFollowUp({ kind: 'assist', teamId: eventTeamId, shooterId: eventPlayerId, askType });
       else if (eventType === '2pta' || eventType === '3pta') setFollowUp({ kind: 'rebound', teamId: eventTeamId, shooterId: eventPlayerId, askType });
-      else if (eventType === 'tov' && eventPlayerId != null) setFollowUp({ kind: 'steal', teamId: otherTeamId(eventTeamId) });
+      else if (eventType === 'tov' && eventPlayerId != null && canBeStolen(ftData?.qualifiers)) setFollowUp({ kind: 'steal', teamId: otherTeamId(eventTeamId) });
       else if (eventType === 'stl') setFollowUp({ kind: 'turnover', teamId: otherTeamId(eventTeamId) });
       else if (eventType === 'blk') {
         const shotTeamId = otherTeamId(eventTeamId);
@@ -2651,7 +2651,7 @@ export default function GameCapture() {
             <DialogDescription className="text-muted-foreground">What happened?</DialogDescription>
           </DialogHeader>
           <div className="grid grid-cols-3 gap-2 mt-2">
-            {TURNOVER_TYPES.filter(([key]) => key !== 'offensive_foul').map(([key, label]) => (
+            {TURNOVER_TYPES.filter(([key]) => key !== 'offensive_foul' && (!tovDialog?.afterSteal || canBeStolen([key]))).map(([key, label]) => (
               <Button key={key} variant="outline" className="h-12 bg-card border-[hsl(var(--border-strong))] text-foreground hover:bg-accent font-semibold"
                 data-testid={`tov-${key}`}
                 onClick={() => { const d = tovDialog!; setTovDialog(null); recordTurnover(d.teamId, d.playerId, key, d.afterSteal); }}>
