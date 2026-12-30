@@ -40,6 +40,7 @@ import { AppHeader } from "@/components/app-header";
 import { LOCAL_MODE_ENABLED } from "@/lib/local-mode";
 import { useOrganiserAccess } from "@/hooks/use-organiser-access";
 import { SingleGames, type SingleGame } from "@/components/single-games";
+import { StartGameDialog, type GameHome } from "@/components/start-game";
 import { singleGamesLeagueId } from "@/lib/organiser";
 import { localApi } from "@/lib/directory";
 import { newGameDefaults } from "@/lib/app-settings";
@@ -135,7 +136,9 @@ export default function LeaguesHub() {
         setSeason("");
         queryClient.invalidateQueries({ queryKey: getListLeaguesQueryKey() });
         queryClient.invalidateQueries({ queryKey: getListGamesQueryKey() });
-        setLocation(`/leagues/${league.id}`);
+        // Made on the way to a game: carry on into that game.
+        if (gameAfterCreate) void startGame({ leagueId: league.id });
+        else setLocation(`/leagues/${league.id}`);
       },
       onError: () => toast.error("Failed to create league"),
     },
@@ -151,23 +154,35 @@ export default function LeaguesHub() {
 
   const hasLeagues = (allLeagues?.length ?? 0) > 0;
   const singleGames = (allGames ?? []).filter(g => personalLeague && g.leagueId === personalLeague.id);
-  const targetLeagues = (leagues ?? []).filter(l => l.viewerRole === "admin" && (l as { siteLeagueId?: string | null }).siteLeagueId)
+  const targetLeagues = (leagues ?? []).filter(l => l.viewerRole === "admin")
     .map(l => ({ id: l.id, uid: (l as unknown as { uid: string }).uid, name: l.name,
       siteLeagueName: (l as { siteLeagueName?: string | null }).siteLeagueName, siteLeagueId: (l as { siteLeagueId?: string | null }).siteLeagueId }));
-  const [startingSingle, setStartingSingle] = useState(false);
-  const startSingleGame = async () => {
-    setStartingSingle(true);
+  const [startOpen, setStartOpen] = useState(false);
+  const [starting, setStarting] = useState<GameHome | null>(null);
+  const [gameAfterCreate, setGameAfterCreate] = useState(false);
+  const openCreate = (thenStartGame: boolean) => {
+    setGameAfterCreate(thenStartGame);
+    setCreateOpen(true);
+  };
+  const startGame = async (home: GameHome) => {
+    if (home === "new") {
+      setStartOpen(false);
+      openCreate(true);
+      return;
+    }
+    setStarting(home);
     try {
-      const leagueId = await singleGamesLeagueId();
+      const leagueId = home === "single" ? await singleGamesLeagueId() : home.leagueId;
       const game = await localApi<{ id: number }>(`/api/leagues/${leagueId}/games`, "POST", newGameDefaults());
       queryClient.invalidateQueries();
       setLocation(`/setup/${game.id}/info?league=${leagueId}`);
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Couldn't start a single game");
-      setStartingSingle(false);
+      toast.error(e instanceof Error ? e.message : "Couldn't start the game");
+      setStarting(null);
     }
   };
   const { canCreate: canCreateLeague, isLoading: accessLoading } = useOrganiserAccess();
+  const canStartGame = canCreateLeague || targetLeagues.length > 0;
 
   return (
     <div className="min-h-[100dvh] bg-background text-foreground flex flex-col">
@@ -192,16 +207,16 @@ export default function LeaguesHub() {
                   Join with a game code
                 </Button>
               )}
-              {ORGANISER_AVAILABLE && canCreateLeague && (
-                <Button onClick={startSingleGame} disabled={startingSingle} data-testid="stat-single-game">
-                  {startingSingle ? <Loader2 className="w-4 h-4 animate-spin" /> : <Zap className="w-4 h-4" />}
-                  Stat a single game
-                </Button>
-              )}
               {canCreateLeague && hasLeagues && (
-                <Button onClick={() => setCreateOpen(true)}>
+                <Button variant="secondary" onClick={() => openCreate(false)}>
                   <Plus className="w-4 h-4" />
                   New league
+                </Button>
+              )}
+              {canStartGame && !leaguesLoading && (
+                <Button onClick={() => setStartOpen(true)} data-testid="start-game">
+                  <Zap className="w-4 h-4" />
+                  Start a game
                 </Button>
               )}
             </div>
@@ -225,7 +240,7 @@ export default function LeaguesHub() {
                 </p>
               </div>
               {canCreateLeague && (
-                <Button size="lg" onClick={() => setCreateOpen(true)}>
+                <Button size="lg" onClick={() => openCreate(false)}>
                   <Plus className="w-5 h-5 mr-2" />
                   Create first league
                 </Button>
@@ -384,6 +399,11 @@ export default function LeaguesHub() {
                   </h2>
                 </div>
 
+                {leagues?.length === 0 && (
+                  <p className="text-sm text-muted-foreground" data-testid="no-leagues">
+                    No leagues yet. A league keeps your teams, games and stats together.
+                  </p>
+                )}
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   {(leagues ?? []).map((league) => {
                     const activeGame = allGames?.find(
@@ -448,6 +468,11 @@ export default function LeaguesHub() {
 
       <JoinGameDialog open={joinOpen} onOpenChange={setJoinOpen} />
 
+      {startOpen && (
+        <StartGameDialog leagues={targetLeagues} canCreateLeague={canCreateLeague} canStartSingle={ORGANISER_AVAILABLE && canCreateLeague}
+          busy={starting} onPick={h => void startGame(h)} onClose={() => setStartOpen(false)} />
+      )}
+
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent>
           <DialogHeader>
@@ -492,7 +517,7 @@ export default function LeaguesHub() {
               {createLeague.isPending ? (
                 <Loader2 className="w-4 h-4 mr-2 animate-spin" />
               ) : null}
-              Create league
+              {gameAfterCreate ? "Create league and set up game" : "Create league"}
             </Button>
           </DialogFooter>
         </DialogContent>

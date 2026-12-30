@@ -16,5 +16,5 @@ cat > dist/public/vercel.json <<'JSON'
 }
 JSON
 cd dist/public
-vercel link --yes --project swish-stats-capture >/dev/null
+vercel link --yes --project swish-stats-capture --scope rhys-farrells-projects >/dev/null
 vercel deploy --yes "$@"

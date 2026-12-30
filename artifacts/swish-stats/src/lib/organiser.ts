@@ -266,11 +266,12 @@ export async function singleGamesLeagueId(): Promise<number> {
 }
 
 /**
- * Move a game into a league the caller runs, link it to one of that league's
- * competition fixtures (or leave it as a new game on the site), and publish it
- * now. Everything the device holds for the game must have synced first.
+ * Move a game into a league the caller runs. If the league is linked to a Swish
+ * competition the game is also tied to one of its fixtures (or left as a new
+ * game on the site) and published now; otherwise it stays private and this
+ * returns null. Everything the device holds for the game must have synced first.
  */
-export async function assignGameToLeague(gameUid: string, leagueUid: string, gameKey: string | null): Promise<string> {
+export async function assignGameToLeague(gameUid: string, leagueUid: string, gameKey: string | null): Promise<string | null> {
   requireOnline();
   await syncNow();
   if (store.outbox.pendingCount() + store.outbox.failedCount() > 0) {
@@ -278,7 +279,7 @@ export async function assignGameToLeague(gameUid: string, leagueUid: string, gam
   }
   const key = check(await supabase.rpc("assign_game_to_league", {
     p_game: gameUid, p_league: leagueUid, p_game_key: gameKey,
-  })) as string;
+  })) as string | null;
   await pullFromServer();
   return key;
 }

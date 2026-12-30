@@ -24,7 +24,8 @@ export type TargetLeague = { id: number; uid: string; name: string; siteLeagueNa
 
 const NEW_GAME = "__new";
 const statusText = (s: string) => (s === "setup" ? "Setting up" : s === "active" ? "In play" : "Final");
-const title = (g: SingleGame) => (g.homeTeamName && g.awayTeamName ? `${g.homeTeamName} v ${g.awayTeamName}` : g.competition || "Single game");
+const title = (g: SingleGame) => (g.homeTeamName && g.awayTeamName ? `${g.homeTeamName} v ${g.awayTeamName}`
+  : g.competition && g.competition !== "Single games" ? g.competition : "Game with no teams yet");
 const href = (g: SingleGame, leagueId: number) =>
   g.status === "setup" ? `/setup/${g.id}/info?league=${leagueId}`
     : g.status === "final" ? `/game/${g.id}/box?league=${leagueId}` : `/game/${g.id}?league=${leagueId}`;
@@ -33,7 +34,7 @@ const href = (g: SingleGame, leagueId: number) =>
 export function SingleGames({ games, personalLeagueId, leagues }: {
   games: SingleGame[];
   personalLeagueId: number;
-  /** Leagues this account runs that are linked to a Swish competition. */
+  /** Leagues this account runs. Only the ones with a siteLeagueId are on the Swish site. */
   leagues: TargetLeague[];
 }) {
   const [adding, setAdding] = useState<SingleGame | null>(null);
@@ -42,12 +43,14 @@ export function SingleGames({ games, personalLeagueId, leagues }: {
     <section className="space-y-4" data-testid="single-games">
       <div>
         <h2 className="text-2xl font-bold flex items-center gap-2">Single games <Lock className="w-4 h-4 text-muted-foreground" aria-label="Private" /></h2>
-        <p className="text-sm text-muted-foreground">Private to you. Nothing here is on the Swish site until you add it to a league.</p>
+        <p className="text-sm text-muted-foreground">
+          Private to you. {leagues.length ? "Add one to a league at any time, even after it's finished." : "Make a league and you can move these into it."}
+        </p>
       </div>
       <div className="divide-y divide-border sa-card overflow-hidden">
         {games.map(g => (
-          <div key={g.id} className="flex items-center gap-3 px-5 py-4" data-testid="single-game-row">
-            <div className="flex-1 min-w-0">
+          <div key={g.id} className="flex flex-wrap items-center gap-3 px-5 py-4" data-testid="single-game-row">
+            <div className="min-w-0 basis-full sm:flex-1 sm:basis-0">
               <div className="font-medium truncate">{title(g)}</div>
               <div className="text-xs text-muted-foreground flex items-center gap-3">
                 <span>{statusText(g.status)}</span>
@@ -55,8 +58,7 @@ export function SingleGames({ games, personalLeagueId, leagues }: {
               </div>
             </div>
             <Link href={href(g, personalLeagueId)}><Button size="sm" variant="outline">{g.status === "final" ? "Box score" : g.status === "setup" ? "Finish setup" : "Open capture"}</Button></Link>
-            <Button size="sm" variant="secondary" className="gap-1.5" disabled={!leagues.length} onClick={() => setAdding(g)}
-              title={leagues.length ? undefined : "You don't run a league linked to a Swish competition yet"} data-testid="add-to-league">
+            <Button size="sm" variant="secondary" className="gap-1.5" disabled={!leagues.length} onClick={() => setAdding(g)} data-testid="add-to-league">
               <Send className="w-3.5 h-3.5" />Add to a league
             </Button>
           </div>
@@ -78,7 +80,7 @@ function AddToLeagueDialog({ game, leagues, onClose }: { game: SingleGame; leagu
   const fixtures = useQuery({
     queryKey: ["assign-fixtures", leagueUid, query],
     queryFn: () => searchSiteFixtures(leagueUid, query),
-    enabled: !!leagueUid,
+    enabled: !!league?.siteLeagueId,
     retry: false,
   });
 
@@ -86,7 +88,7 @@ function AddToLeagueDialog({ game, leagues, onClose }: { game: SingleGame; leagu
     setBusy(true);
     try {
       await assignGameToLeague(game.uid, leagueUid, fixture === NEW_GAME ? null : fixture);
-      toast.success(game.status === "setup" ? "Game added to the league" : "Game added to the league and published");
+      toast.success(league?.siteLeagueId && game.status !== "setup" ? `Added to ${league.name} and published` : `Added to ${league?.name ?? "the league"}`);
       await qc.invalidateQueries();
       onClose();
     } catch (e) {
@@ -101,8 +103,7 @@ function AddToLeagueDialog({ game, leagues, onClose }: { game: SingleGame; leagu
         <DialogHeader>
           <DialogTitle>Add to a league</DialogTitle>
           <DialogDescription>
-            {title(game)}: pick the league, then the game on the Swish site it should fill.
-            {game.status !== "setup" && " Its stats are published as soon as you confirm."}
+            {title(game)}. Everything recorded so far moves with it.
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4">
@@ -111,13 +112,21 @@ function AddToLeagueDialog({ game, leagues, onClose }: { game: SingleGame; leagu
             <Select value={leagueUid} onValueChange={v => { setLeagueUid(v); setFixture(NEW_GAME); }}>
               <SelectTrigger data-testid="assign-league"><SelectValue placeholder="Choose a league" /></SelectTrigger>
               <SelectContent>
-                {leagues.map(l => <SelectItem key={l.uid} value={l.uid}>{l.name}{l.siteLeagueName ? ` · ${l.siteLeagueName}` : ""}</SelectItem>)}
+                {leagues.map(l => <SelectItem key={l.uid} value={l.uid}>{l.name}{l.siteLeagueName && l.siteLeagueName !== l.name ? ` · ${l.siteLeagueName}` : ""}</SelectItem>)}
               </SelectContent>
             </Select>
           </div>
-          {league && (
+          {league && !league.siteLeagueId && (
+            <p className="text-sm text-muted-foreground" data-testid="assign-private">
+              {league.name} isn't on the Swish site, so only its members will see the game.
+            </p>
+          )}
+          {league?.siteLeagueId && (
             <div className="space-y-2">
               <Label>Game on the Swish site</Label>
+              <p className="text-sm text-muted-foreground">
+                {league.name} is on the Swish site, so {game.status === "setup" ? "this game will be public once scoring starts." : "this game's stats go public as soon as you add it."}
+              </p>
               <Input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search by team" aria-label="Search fixtures" />
               <div className="space-y-1.5 max-h-64 overflow-y-auto">
                 <button type="button" onClick={() => setFixture(NEW_GAME)} data-testid="assign-new"
